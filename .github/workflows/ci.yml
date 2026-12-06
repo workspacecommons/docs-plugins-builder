@@ -1,0 +1,25 @@
+name: CI
+
+# Quoted so strict YAML parsers do not read `on` as a boolean; GitHub
+# treats both forms identically.
+"on":
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint builder
+        run: docker run --rm -v "$PWD:/mnt" koalaman/shellcheck:v0.11.0 -x builder
+
+  bats:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the bats suite
+        run: docker run --rm -v "$PWD:/code" bats/bats:1.11.1 tests

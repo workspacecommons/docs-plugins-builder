@@ -93,10 +93,10 @@ setup() {
   [ "$output" == 'workspacecommons' ]
 }
 
-@test "usage without arguments lists the four subcommands and never lock" {
+@test "usage without arguments lists the five subcommands and never lock" {
   run ./builder
   [ "$status" -eq 1 ]
-  [[ "$output" == *'plan | build | test | smoke'* ]]
+  [[ "$output" == *'plan | build | test | smoke | push'* ]]
   [[ "$output" != *lock* ]]
 }
 
@@ -105,7 +105,7 @@ setup() {
   for sub in bogus lock 'lock --check'; do
     run ./builder "$sub"
     [ "$status" -eq 1 ]
-    [[ "$output" == *'plan | build | test | smoke'* ]]
+    [[ "$output" == *'plan | build | test | smoke | push'* ]]
   done
 }
 
@@ -115,6 +115,24 @@ setup() {
   [[ "$output" == *'TEST_COMMAND'* ]]
   run env TEST_COMMAND='' ./builder test
   [ "$status" -eq 0 ]
+}
+
+@test "push refuses an unset or empty REGISTRY before any login" {
+  run env -u REGISTRY ./builder push
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'REGISTRY is empty'* ]]
+  run env REGISTRY='' ./builder push
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'REGISTRY is empty'* ]]
+}
+
+@test "push refuses when only one of REGISTRY_USERNAME and REGISTRY_PASSWORD is set" {
+  run env -u REGISTRY_PASSWORD REGISTRY='ghcr.io/example' REGISTRY_USERNAME='someone' ./builder push
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'set both REGISTRY_USERNAME and REGISTRY_PASSWORD, or neither'* ]]
+  run env -u REGISTRY_USERNAME REGISTRY='ghcr.io/example' REGISTRY_PASSWORD='secret' ./builder push
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'set both REGISTRY_USERNAME and REGISTRY_PASSWORD, or neither'* ]]
 }
 
 @test "resolve_source_url: GITHUB_REPOSITORY outranks SOURCE_URL, SOURCE_URL is used alone, both unset yields empty" {
@@ -160,4 +178,12 @@ setup() {
     'docs-plugin-lti==0.1.0' '@workspacecommons/docs-plugin-lti@0.1.0'
   [ "$status" -eq 0 ]
   [ "$output" == 'add4014-lti-929ca8e5' ]
+}
+
+@test "registry_login_hint names both ways to authenticate and the registry host" {
+  run registry_login_hint ghcr.io/workspacecommons
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'docker login ghcr.io'* ]]
+  [[ "$output" == *'REGISTRY_USERNAME and REGISTRY_PASSWORD'* ]]
+  [[ "$output" == *'write:packages'* ]]
 }

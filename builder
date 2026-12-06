@@ -12,7 +12,7 @@ source lib/pure.sh
 # shellcheck source=lib/sources.sh
 source lib/sources.sh
 
-usage() { printf 'Usage: ./builder {plan | build | test | smoke}\n' >&2; }
+usage() { printf 'Usage: ./builder {plan | build | test | smoke | push}\n' >&2; }
 
 # Resolve the Docs commit, compute the tag and export every variable
 # docker-bake.hcl consumes, once for plan and build so the two commands
@@ -100,6 +100,45 @@ smoke() {
   docker compose -f docker/smoke-compose.yml up --exit-code-from checks
 }
 
+# REGISTRY gates the command as a pure environment check, so an empty registry
+# is refused before docker, git or yq is reached; when given, the password goes
+# to docker login on stdin, never on an argument list or into any file.
+push() {
+  local backend_image frontend_image
+  if [[ -z "${REGISTRY:-}" ]]; then
+    printf 'error: REGISTRY is empty; export REGISTRY=ghcr.io/<owner> to push\n' >&2
+    return 1
+  fi
+  # Both variables log in; neither assumes `docker login` was already done by
+  # hand (the token then never enters the environment); one alone is a mistake.
+  if [[ -n "${REGISTRY_USERNAME:-}" && -z "${REGISTRY_PASSWORD:-}" ]] ||
+    [[ -z "${REGISTRY_USERNAME:-}" && -n "${REGISTRY_PASSWORD:-}" ]]; then
+    printf 'error: set both REGISTRY_USERNAME and REGISTRY_PASSWORD, or neither to use the docker login already done for %s\n' "$REGISTRY" >&2
+    return 1
+  fi
+  prepare_bake || return 1
+  backend_image="${REGISTRY:+$REGISTRY/}docs-backend:${TAG}"
+  frontend_image="${REGISTRY:+$REGISTRY/}docs-frontend:${TAG}"
+  if [[ -n "${REGISTRY_USERNAME:-}" ]]; then
+    printf '%s\n' "$REGISTRY_PASSWORD" | docker login "$REGISTRY" --username "$REGISTRY_USERNAME" --password-stdin ||
+      { registry_login_hint "$REGISTRY" >&2; return 1; }
+  else
+    printf 'no REGISTRY_USERNAME/REGISTRY_PASSWORD: using the docker login already done for %s\n' "$REGISTRY"
+  fi
+  printf 'pushing %s\n' "$backend_image"
+  docker push "$backend_image" || { registry_login_hint "$REGISTRY" >&2; return 1; }
+  printf 'pushing %s\n' "$frontend_image"
+  docker push "$frontend_image" || { registry_login_hint "$REGISTRY" >&2; return 1; }
+  printf '\nHelm values for the pushed images:\n'
+  printf 'images:\n'
+  printf '  backend:\n'
+  printf '    repository: %s\n' "${backend_image%:*}"
+  printf '    tag: %s\n' "$TAG"
+  printf '  frontend:\n'
+  printf '    repository: %s\n' "${frontend_image%:*}"
+  printf '    tag: %s\n' "$TAG"
+}
+
 # Dispatch only when executed, so the bats suite can source the helpers.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   case "${1:-}" in
@@ -107,6 +146,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     build) build ;;
     test) test ;;
     smoke) smoke ;;
+    push) push ;;
     *) usage && exit 1 ;;
   esac
 fi

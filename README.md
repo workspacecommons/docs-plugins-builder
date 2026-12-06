@@ -21,6 +21,7 @@ container registry. The repository is meant to be forked: a fork edits
   every value arrives as an exported variable.
 - `smoke` brings the two built production images up with a `checks` service
   that asserts the plugin apps are actually served, then tears the stack down.
+- `push` publishes exactly the two images `smoke` just verified.
 
 ## The plugin system is experimental
 
@@ -66,7 +67,7 @@ registry:                     # e.g. ghcr.io/<lowercase-owner>; REGISTRY env win
 
 ## Commands
 
-`./builder {plan | build | test | smoke}` (no arguments prints this
+`./builder {plan | build | test | smoke | push}` (no arguments prints this
 usage). Every subcommand that acts needs a Docker installation;
 `plan`/`build`/`smoke` also need network access to `docs.repository`.
 
@@ -97,6 +98,12 @@ usage). Every subcommand that acts needs a Docker installation;
   the next deploy. The stack is always torn down, success or failure.
   Plugin runtime settings can be passed via `docker/plugins.env` (gitignored;
   `SMOKE_PLUGINS_ENV_FILE` overrides the path).
+- **`push`** — logs in to `REGISTRY` with `REGISTRY_USERNAME` and
+  `REGISTRY_PASSWORD` (read from the environment only, never from a file) when
+  both are set, or uses the `docker login` you already did by hand when neither
+  is, and pushes the exact two images `smoke` just verified, then prints a Helm
+  values snippet for them. Refuses before any Docker call when `REGISTRY` is
+  empty or only one of the two credentials is set.
 
 ## Image names and tags
 
@@ -135,6 +142,32 @@ plugin-list labels `com.<org>.backend-plugins`/`com.<org>.frontend-plugins`
 (`<org>` from the Docs repository URL) and `unreleased=true` when
 `docs.version` is a SHA.
 
+## Forking and publishing
+
+1. Fork this repository.
+2. In your fork, edit `builder.yaml`: your Docs repository (or keep the
+   default), the Docs version, your plugin entries and the `apps` they add.
+   `registry` can stay empty.
+3. Verify locally: `export SOURCE_URL=https://github.com/<you>/docs-plugins-builder`
+   (or set `GITHUB_REPOSITORY=<you>/docs-plugins-builder`), then
+   `./builder plan` to review, `./builder build && ./builder smoke` to build
+   and verify. Publish with
+   `REGISTRY=ghcr.io/<you> ./builder push` after a one-time `docker login ghcr.io`
+   (a token with the `write:packages` scope), or with `REGISTRY_USERNAME` and
+   `REGISTRY_PASSWORD` in the environment to log in on the fly.
+
+## Upgrading Docs or a plugin
+
+- **Edit `builder.yaml` directly.** Set `docs.version` to a new semver (the
+  next run resolves the tag `v<version>`) or commit SHA, and/or change a
+  published pin — then run `build`/`smoke`/`push`. A new version, SHA or pin
+  yields a new tag, never an overwrite.
+- **Unpublished plugin.** Any specifier containing a URL is a valid pin: e.g.
+  `plugins.backend: ["https://github.com/<owner>/<repo>/archive/<ref>.tar.gz"]`
+  or a pip/npm tarball URL, `plugins.frontend:
+  ["https://registry.npmjs.org/@scope/name/-/name-x.y.z.tgz"]`. The URL
+  pin identifies exact content the same way a version pin does.
+
 ## Known limits
 
 These are open questions in the project's spec; nothing here resolves them.
@@ -152,3 +185,7 @@ These are open questions in the project's spec; nothing here resolves them.
 ## License
 
 MIT — see `LICENSE`.
+
+If the login or a push fails, `./builder push` prints the two ways to fix it:
+`docker login <registry>` once by hand (a token with `write:packages`), or export
+`REGISTRY_USERNAME` and `REGISTRY_PASSWORD` so the builder logs in itself.

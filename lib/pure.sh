@@ -68,3 +68,12 @@ docs_org() {
   rest=${rest#*/}
   printf '%s\n' "${rest%%/*}"
 }
+
+# What to tell the user when a login or a push to the registry fails: the two
+# ways to authenticate, so the message alone is enough to fix it.
+registry_login_hint() {
+  local registry="$1"
+  printf 'error: could not log in or push to %s. If it is an authentication error, either:\n' "$registry"
+  printf '  1. log in once by hand: docker login %s   (a token with the write:packages scope), or\n' "${registry%%/*}"
+  printf '  2. export REGISTRY_USERNAME and REGISTRY_PASSWORD (the token) so ./builder push logs in itself.\n'
+}

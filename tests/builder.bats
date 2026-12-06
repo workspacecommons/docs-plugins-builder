@@ -286,6 +286,15 @@ setup() {
   [ "$output" == "$BATS_TEST_TMPDIR/plugins/lti/backend" ]
 }
 
+@test "bake_auth_args forwards ssh for an ssh Docs URL and passes GIT_AUTH_TOKEN as a secret, and adds nothing otherwise" {
+  DOCS_REPOSITORY='https://github.com/org/docs.git' bake_auth_args
+  [ "${#BAKE_AUTH[@]}" -eq 0 ]
+  DOCS_REPOSITORY='git@github.com:org/docs.git' bake_auth_args
+  [ "${BAKE_AUTH[*]}" == "--set *.ssh=default" ]
+  DOCS_REPOSITORY='https://github.com/org/docs.git' GIT_AUTH_TOKEN='x' bake_auth_args
+  [ "${BAKE_AUTH[*]}" == "--set *.secrets=id=GIT_AUTH_TOKEN,env=GIT_AUTH_TOKEN" ]
+}
+
 @test "registry_login_hint names both ways to authenticate and the registry host" {
   run registry_login_hint ghcr.io/workspacecommons
   [ "$status" -eq 0 ]

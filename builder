@@ -58,6 +58,21 @@ plan() {
   docker buildx bake --print -f docker-bake.hcl
 }
 
+# BuildKit fetches the git context of Docs itself, without the credentials git
+# uses here, so a private Docs repository needs its own: an ssh URL
+# (git@github.com:<org>/docs.git) forwards the agent of the caller, and
+# GIT_AUTH_TOKEN, when exported, goes to BuildKit as a secret. Nothing is read
+# from a file or written to an argument list.
+bake_auth_args() {
+  BAKE_AUTH=()
+  if [[ "$DOCS_REPOSITORY" == git@* || "$DOCS_REPOSITORY" == ssh://* ]]; then
+    BAKE_AUTH+=(--set '*.ssh=default')
+  fi
+  if [[ -n "${GIT_AUTH_TOKEN:-}" ]]; then
+    BAKE_AUTH+=(--set '*.secrets=id=GIT_AUTH_TOKEN,env=GIT_AUTH_TOKEN')
+  fi
+}
+
 # Never clone: BuildKit fetches the remote context itself. docker-bake.hcl
 # declares the targets, labels and tags; the script supplies them as the
 # exported variables above and runs the whole build in one bake call.
@@ -71,7 +86,8 @@ build() {
     return 1
   fi
   pack_plugins || return 1
-  docker buildx bake --load -f docker-bake.hcl default
+  bake_auth_args
+  docker buildx bake --load -f docker-bake.hcl "${BAKE_AUTH[@]}" default
   backend_image="${REGISTRY:+$REGISTRY/}docs-backend:${TAG}"
   frontend_image="${REGISTRY:+$REGISTRY/}docs-frontend:${TAG}"
   printf 'built %s and %s\n' "$backend_image" "$frontend_image"
@@ -87,7 +103,8 @@ test() {
   prepare_bake || return 1
   SOURCE_URL=$(resolve_source_url)
   export SOURCE_URL
-  docker buildx bake --load -f docker-bake.hcl backend-test
+  bake_auth_args
+  docker buildx bake --load -f docker-bake.hcl "${BAKE_AUTH[@]}" backend-test
   # TEST_COMMAND is an arbitrary shell command, not the image entrypoint.
   docker run --rm --entrypoint sh docs-backend-development:latest -c "$TEST_COMMAND"
 }

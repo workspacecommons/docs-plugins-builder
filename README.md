@@ -98,6 +98,15 @@ plugins:
   both are set, and `BUILDER_YAML` points `builder` at an alternate config
   file.
 
+### A private Docs repository
+
+BuildKit fetches the git context of Docs itself, without the credentials your
+`git` uses, so a private `docs.repository` needs its own. Either export
+`GIT_AUTH_TOKEN` (a token that can read the repository; `build` and `test` hand
+it to BuildKit as a secret, never as an argument or a file), or write the ssh
+form `git@github.com:<org>/docs.git` and load your ssh agent (`ssh-add -l`
+lists the keys it holds): `build` then forwards the agent.
+
 ## Commands
 
 `./builder {plan | build | test | smoke | push}` (no arguments prints this
@@ -221,10 +230,6 @@ local source.
 
 These are open questions in the project's spec; nothing here resolves them.
 
-- Private Docs repositories are not yet supported. `builder` never clones
-  Docs — BuildKit fetches the remote context itself — and there is no
-  credential passthrough, so `docs.repository` must be reachable without
-  authentication from wherever the build runs.
 - `build` feeds the packed wheels/tarballs to both targets as a named
   `plugins` build context, but the Docs build stage that consumes it is
   owned by the upstream Docs fork: whether the Docs commit pinned in

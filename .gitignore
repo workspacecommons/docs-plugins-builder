@@ -1,0 +1,4 @@
+# Local working files, never committed
+.factory/
+briefs/
+factory.config.json

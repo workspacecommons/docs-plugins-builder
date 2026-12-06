@@ -8,7 +8,9 @@ docs:
   # A released Docs version (semver such as 4.2.0, resolved from the git tag
   # v4.2.0). TEMPORARY: until the plugin system is released, a full commit
   # SHA (40 hex characters) is accepted and builds that unreleased commit.
-  version: add4014204415bf85172fc469154f12e556c0abe
+  # This one is the head of the lti/v1 branch: it declares the build context
+  # `plugins` that the sources below are handed to.
+  version: a4969df155543f4c201c474a7b607eff7c5e7f34
 plugins:
   # Each plugin is one of three forms, mixed freely within the same list:
   #   - docs-plugin-lti==0.1.0                       published pin
@@ -20,9 +22,13 @@ plugins:
   # A git ref pins by the SHA it resolves to, a local folder by a hash of
   # its tracked content, so neither carries a version string; only published
   # specifiers must pin ==version / @version / URL exactly.
-  backend:                    # pip specifiers, one per line
-    - docs-plugin-lti==0.1.0
-  frontend:                   # npm specifiers, one per line
-    - "@workspacecommons/docs-plugin-lti@0.1.0"
+  backend:
+    - git: https://github.com/workspacecommons/docs-plugin-lti.git
+      ref: main
+      subdirectory: backend
+  frontend:
+    - git: https://github.com/workspacecommons/docs-plugin-lti.git
+      ref: main
+      subdirectory: frontend
 apps: [lti]                   # django app names, used by `smoke`
 registry:                     # e.g. ghcr.io/<lowercase-owner>; REGISTRY env wins

@@ -1,0 +1,30 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "fileMatch": ["^builder\\.yaml$"],
+      "description": "Bump docs.version to the newest tag of the Docs repository",
+      "matchStrings": ["version:\\s*(?<currentValue>[^\\s#]+)"],
+      "depNameTemplate": "docs",
+      "packageNameTemplate": "https://github.com/workspacecommons/docs",
+      "datasourceTemplate": "git-tags"
+    },
+    {
+      "customType": "regex",
+      "fileMatch": ["^builder\\.yaml$"],
+      "description": "Bump each pinned backend plugin on PyPI; anchored at the block-sequence dash so a '-' or '==' inside a git/path/ref value cannot extract a dep",
+      "matchStrings": ["(?m)^\\s*-\\s*(?<depName>[^=\\s]+)==(?<currentValue>[^\\s]+)"],
+      "datasourceTemplate": "pypi"
+    },
+    {
+      "customType": "regex",
+      "fileMatch": ["^builder\\.yaml$"],
+      "description": "Bump each pinned frontend plugin on npm; anchored at the block-sequence dash so a '-' or '@' inside a git/path/ref value cannot extract a dep",
+      "matchStrings": [
+        "(?m)^\\s*-\\s*\"?(?<depName>@?[^@\\s/]+(?:/[^@\\s]+)?)@(?<currentValue>[^\\s@\"]+)\"?"
+      ],
+      "datasourceTemplate": "npm"
+    }
+  ]
+}

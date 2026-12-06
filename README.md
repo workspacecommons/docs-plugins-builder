@@ -23,6 +23,8 @@ container registry. The repository is meant to be forked: a fork edits
 - `smoke` brings the two built production images up with a `checks` service
   that asserts the plugin apps are actually served, then tears the stack down.
 - `push` publishes exactly the two images `smoke` just verified.
+- Renovate proposes bumps of the Docs version and of each published plugin
+  pin as isolated pull requests that touch only `builder.yaml`.
 
 ## The plugin system is experimental
 
@@ -231,6 +233,11 @@ local source.
   published pin, a git entry's `ref`, or the files of a local folder — then
   run the workflow or `build`/`smoke`/`push` locally. A new version, SHA,
   pin or folder content yields a new tag, never an overwrite.
+- **Let Renovate open the bump.** Three custom regex managers propose one
+  isolated pull request per dependency: `docs.version` from git tags of the
+  Docs repository, backend plugins from PyPI (`name==version`) and frontend
+  plugins from npm (`name@version`). A git `ref` and a local folder are none
+  of Renovate's concern — neither has a version to propose.
 - **Unpublished plugin.** Any specifier containing a URL is a valid pin: e.g.
   `plugins.backend: ["https://github.com/<owner>/<repo>/archive/<ref>.tar.gz"]`
   or a pip/npm tarball URL, `plugins.frontend:

@@ -35,6 +35,23 @@ validate_plugin_pins() {
   done
 }
 
+# Tells one plugin entry apart: a bare string is a published specifier, an
+# object with a git key is a git source; any other object is refused and
+# named. It reads the compact JSON yq emits per entry.
+classify_plugin_entry() {
+  local entry="$1"
+  if [[ "$entry" != '{'* ]]; then
+    printf 'published\n'
+    return
+  fi
+  if [[ "$entry" =~ \"git\"[[:space:]]*: ]]; then
+    printf 'git\n'
+    return
+  fi
+  printf 'error: plugin entry %s is neither a pinned specifier nor a git map\n' "$entry" >&2
+  return 1
+}
+
 # tag = <version>-<NAME>-<hash> ('+' becomes '_', a SHA becomes
 # '<first 7 hex>'); <hash> is the first 8 hex of sha256(DOCS_SHA + both
 # plugin lists), so a moved tag or an edited pin yields a new tag instead of

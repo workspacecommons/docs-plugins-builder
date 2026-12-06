@@ -11,13 +11,38 @@ yaml() {
   docker run --rm -v "$host_path:/work/config.yaml" "$YQ_IMAGE" -r "$@" /work/config.yaml
 }
 
-# Joins one plugin list into the space-separated string the bake args and the
-# tag hash share, refusing any entry that does not pin an exact version.
+# Joins one plugin list (yq emits each entry as compact JSON, one per line)
+# into the space-separated token string the bake args and the tag hash
+# share: published specifiers pass through verbatim, git entries become
+# <url>@<sha>#<subdirectory> with the ref resolved on every run. Only
+# published tokens are pin-checked: a git ref pins by the SHA it resolves
+# to, not by a version string.
 read_plugins() {
-  local list="$1" out
-  out=$(yaml "$list // [] | join(\" \")") || return 1
-  validate_plugin_pins "$out" || return 1
-  printf '%s\n' "$out"
+  local list="$1" entry kind url ref sha subdir token out="" pins=""
+  while IFS= read -r entry; do
+    subdir=""
+    kind=$(classify_plugin_entry "$entry") || return 1
+    case "$kind" in
+      published)
+        token=$entry
+        pins="$pins $token"
+        ;;
+      git)
+        url=$(sed -n 's/.*"git":"\([^"]*\)".*/\1/p' <<< "$entry")
+        ref=$(sed -n 's/.*"ref":"\([^"]*\)".*/\1/p' <<< "$entry")
+        subdir=$(sed -n 's/.*"subdirectory":"\([^"]*\)".*/\1/p' <<< "$entry")
+        [[ -n "$ref" ]] || { printf 'error: plugin entry %s is missing its ref\n' "$entry" >&2; return 1; }
+        sha=$(resolve_git_ref "$url" "$ref") || return 1
+        token="$url@$sha"
+        if [[ -n "$subdir" ]]; then
+          token="$token#$subdir"
+        fi
+        ;;
+    esac
+    out="$out $token"
+  done < <(yaml -o=json -I 0 "$list // [] | .[]")
+  validate_plugin_pins "${pins# }" || return 1
+  printf '%s\n' "${out# }"
 }
 
 load_env() {
@@ -74,6 +99,113 @@ resolve_docs_sha() {
   else
     resolve_git_ref "$repo" "$version"
   fi
+}
+
+# Packed form of one plugin list, iterated the way read_plugins iterates
+# it: published specifiers (already exact pins) pass through verbatim, each
+# git or local entry is materialized and packed into .builder/plugins/.
+# Only build calls this; a preview must not run npm pack or pip wheel,
+# which is why plan keeps the resolved references instead.
+pack_plugin_list() {
+  local list="$1" kind="$2" entry entry_kind url ref subdir path sha src tmp
+  local args=""
+  while IFS= read -r entry; do
+    subdir=""
+    entry_kind=$(classify_plugin_entry "$entry") || return 1
+    case "$entry_kind" in
+      published)
+        args="$args $entry"
+        ;;
+      git)
+        url=$(sed -n 's/.*"git":"\([^"]*\)".*/\1/p' <<< "$entry")
+        ref=$(sed -n 's/.*"ref":"\([^"]*\)".*/\1/p' <<< "$entry")
+        subdir=$(sed -n 's/.*"subdirectory":"\([^"]*\)".*/\1/p' <<< "$entry")
+        sha=$(resolve_git_ref "$url" "$ref") || return 1
+        tmp=$(materialize_git_source "$url" "$sha" "$subdir") || return 1
+        src="$tmp${subdir:+/$subdir}"
+        args="$args $(pack_plugin_source "$src" "$kind")" || { rm -rf "$tmp"; return 1; }
+        rm -rf "$tmp"
+        ;;
+    esac
+  done < <(yaml -o=json -I 0 "$list // [] | .[]")
+  printf '%s\n' "${args# }"
+}
+
+# Materializes a plugin git source at its resolved SHA into a throwaway
+# folder and prints it: clone --branch cannot take a bare 40-hex SHA, so
+# the one-commit fetch resolve_git_ref uses is repeated into a checkout
+# that stays. The caller removes the folder once it has been packed.
+materialize_git_source() {
+  local url="$1" sha="$2" subdir="$3" tmp
+  tmp=$(mktemp -d)
+  git init -q "$tmp"
+  git -C "$tmp" fetch -q --depth=1 "$url" "$sha" || {
+    rm -rf "$tmp"
+    printf 'error: could not fetch %s at %s\n' "$url" "$sha" >&2
+    return 1
+  }
+  git -C "$tmp" checkout -q FETCH_HEAD
+  if [[ -n "$subdir" && ! -d "$tmp/$subdir" ]]; then
+    rm -rf "$tmp"
+    printf 'error: subdirectory %s not found in %s\n' "$subdir" "$url" >&2
+    return 1
+  fi
+  printf '%s\n' "$tmp"
+}
+
+# Packs one source folder into .builder/plugins/ and prints the bake
+# argument it yields: /plugins/<wheel> for a backend entry, <name>@/plugins/
+# <tarball> for a frontend one, the name and filename read from the pack
+# tool's own output, never by extracting the archive. The container runs as
+# the calling user (its HOME moved out of /root) so the build metadata the
+# tools write stays deletable by the host; the source mount must be
+# writable, which is why pack_plugin_list packs a local entry from a copy.
+pack_plugin_source() {
+  local src="$1" kind="$2" json name filename before after artifact
+  if [[ "$kind" == frontend ]]; then
+    json=$(docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+      -v "$src:/work/src" \
+      -v "$PLUGINS_DIR:/work/plugins" \
+      "$NODE_IMAGE" sh -c "cd /work/src && npm pack --pack-destination /work/plugins --json") || return 1
+    name=$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$json")
+    filename=$(sed -n 's/.*"filename"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$json")
+    [[ -n "$name" && -n "$filename" ]] || {
+      printf 'error: npm pack wrote no package name or tarball filename for %s\n' "$src" >&2
+      return 1
+    }
+    printf '%s@/plugins/%s\n' "$name" "$filename"
+  else
+    before=$(find "$PLUGINS_DIR" -maxdepth 1 -name '*.whl' -printf '%f\n' | LC_ALL=C sort)
+    # pip's status lines go to stdout and would leak into the bake
+    # argument string, so this pack stays silent and the wheel is named
+    # from the file-list diff instead.
+    docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+      -v "$src:/work/src" \
+      -v "$PLUGINS_DIR:/work/plugins" \
+      "$PYTHON_IMAGE" sh -c "cd /work/src && python -m pip wheel --no-deps -w /work/plugins ." > /dev/null || return 1
+    after=$(find "$PLUGINS_DIR" -maxdepth 1 -name '*.whl' -printf '%f\n' | LC_ALL=C sort)
+    artifact=$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after"))
+    [[ -n "$artifact" && "$(wc -l <<< "$artifact")" -eq 1 ]] || {
+      printf 'error: pip wheel wrote no single wheel for %s\n' "$src" >&2
+      return 1
+    }
+    printf '/plugins/%s\n' "$artifact"
+  fi
+}
+
+# The build-only entry point: wipes .builder/plugins/ so no stale artifact
+# leaks into the bake context, packs every git/local source of both lists
+# into it, and re-exports the plugin lists as the bake arguments
+# (/plugins/<file>, <name>@/plugins/<file>.tgz) the Docs Dockerfiles
+# install. The image tag and the OCI labels keep the resolved references
+# prepare_bake exported — hash and <url>@<sha>#<subdirectory> identify the
+# content, the file paths only locate it inside this build.
+pack_plugins() {
+  rm -rf "$PLUGINS_DIR"
+  mkdir -p "$PLUGINS_DIR"
+  BACKEND_PLUGINS=$(pack_plugin_list '.plugins.backend' backend) || return 1
+  FRONTEND_PLUGINS=$(pack_plugin_list '.plugins.frontend' frontend) || return 1
+  export BACKEND_PLUGINS FRONTEND_PLUGINS
 }
 
 # org.opencontainers.image.source: GITHUB_REPOSITORY (owner/repo in CI)

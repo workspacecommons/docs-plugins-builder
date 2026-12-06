@@ -6,6 +6,15 @@ CONFIG_FILE="${BUILDER_YAML:-builder.yaml}"
 # yq runs from its pinned image so every fork parses the same way; Docker
 # is already the hard dependency, so this adds no host install.
 YQ_IMAGE="mikefarah/yq:4.44.3"
+# Plugin sources are packed in throwaway containers built from the same
+# base images Docs' own Dockerfiles pin, so neither npm nor pip is ever
+# installed on the host.
+NODE_IMAGE="node:24-alpine"
+PYTHON_IMAGE="python:3.14.8-alpine"
+# Where build drops the packed wheels and tarballs; wiped and recreated
+# on every run, and gitignored.
+PLUGINS_DIR="$PWD/.builder/plugins"
+
 # The helpers live in lib/ so that no single file outgrows the 400-line budget.
 # shellcheck source=lib/pure.sh
 source lib/pure.sh
@@ -61,6 +70,7 @@ build() {
     printf 'error: set GITHUB_REPOSITORY or SOURCE_URL to label org.opencontainers.image.source\n' >&2
     return 1
   fi
+  pack_plugins || return 1
   docker buildx bake --load -f docker-bake.hcl default
   backend_image="${REGISTRY:+$REGISTRY/}docs-backend:${TAG}"
   frontend_image="${REGISTRY:+$REGISTRY/}docs-frontend:${TAG}"

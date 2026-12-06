@@ -41,6 +41,22 @@ setup() {
   [[ "$output" == *'docs-plugin-foo'* ]]
 }
 
+@test "classify_plugin_entry tells a bare published specifier from a git map" {
+  run classify_plugin_entry 'docs-plugin-lti==0.1.0'
+  [ "$status" -eq 0 ]
+  [ "$output" == 'published' ]
+  run classify_plugin_entry '{"git":"https://github.com/org/docs-plugin.git","ref":"main","subdirectory":"plugins/lti"}'
+  [ "$status" -eq 0 ]
+  [ "$output" == 'git' ]
+}
+
+@test "classify_plugin_entry refuses an object without a git key, naming it" {
+  run classify_plugin_entry '{"ref":"main","subdirectory":"plugins/lti"}'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'neither a pinned specifier nor a git map'* ]]
+  [[ "$output" == *'"ref":"main"'* ]]
+}
+
 @test "compute_tag builds the content-hash tag, matching a sha256 of SHA plus both plugin lists" {
   local docs_sha='1111111111111111111111111111111111111111'
   local backend='docs-plugin-lti==0.1.0'
@@ -171,6 +187,23 @@ setup() {
   [ -f LICENSE ]
   run head -1 LICENSE
   [ "$output" == 'MIT License' ]
+}
+
+@test "compute_tag changes when a resolved git plugin token's <url>@<sha>#<subdirectory> SHA changes" {
+  local docs_sha='1111111111111111111111111111111111111111'
+  local backend_before='docs-plugin-lti==0.1.0 https://github.com/org/docs-plugin.git@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#plugins/lti'
+  local backend_after='docs-plugin-lti==0.1.0 https://github.com/org/docs-plugin.git@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb#plugins/lti'
+  local frontend='@workspacecommons/docs-plugin-lti@0.1.0'
+  local tag_before tag_after
+  run compute_tag '4.2.0' "$docs_sha" 'lti' "$backend_before" "$frontend"
+  [ "$status" -eq 0 ]
+  tag_before="$output"
+  run compute_tag '4.2.0' "$docs_sha" 'lti' "$backend_after" "$frontend"
+  [ "$status" -eq 0 ]
+  tag_after="$output"
+  [ "$tag_before" != "$tag_after" ]
+  run compute_tag '4.2.0' "$docs_sha" 'lti' "$backend_before" "$frontend"
+  [ "$output" == "$tag_before" ]
 }
 
 @test "compute_tag matches the README's worked example (published pins, an unreleased Docs commit)" {

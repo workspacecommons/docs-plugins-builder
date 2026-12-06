@@ -12,8 +12,9 @@ container registry. The repository is meant to be forked: a fork edits
   the two plugin lists, the Django app names and the registry. It is the only
   file a fork edits.
 - `builder` reads that file through `yq` (run from a pinned Docker image, so a
-  fork needs no install beyond Docker), resolves the Docs version to a commit
-  SHA on every run, and exports everything the build needs.
+  fork needs no install beyond Docker), resolves the Docs version and each git
+  plugin `ref` to a commit SHA on every run, and exports everything the build
+  needs.
 - `docker-bake.hcl` declares the builds: `backend` (root `Dockerfile`, target
   `backend-production`) and `frontend` (`src/frontend/Dockerfile`, target
   `frontend-production`), both from the remote context `<repo>#<sha>` (Docs is
@@ -52,14 +53,42 @@ apps: [lti]                   # django app names, used by `smoke`
 registry:                     # e.g. ghcr.io/<lowercase-owner>; REGISTRY env wins
 ```
 
+A plugin may also come from a git repository:
+
+```yaml
+plugins:
+  backend:
+    - docs-plugin-lti==0.1.0                       # published pin
+    - git: https://github.com/org/docs-plugin.git  # git source
+      ref: main                                    # branch, tag or SHA
+      subdirectory: backend                        # optional
+  frontend:
+    - "@workspacecommons/docs-plugin-lti@0.1.0"
+    - git: https://github.com/org/docs-plugin.git
+      ref: v1.2.0
+      subdirectory: frontend
+```
+
 - `name` is embedded in the image tag (see below).
 - `docs.repository` is any git URL; `docs.version` is a released semver
   (`x.y.z[-pre][+build]`, resolved from the peeled tag `v<version>`) or,
   temporarily, a 40-hex commit SHA.
-- A plugin entry is a published specifier, a string such as
-  `docs-plugin-lti==0.1.0` (pip) or `"@workspacecommons/docs-plugin-lti@0.1.0"`
-  (npm), or a URL. It must pin exact content (`==x.y.z`, `@x.y.z`, or a URL);
-  an unpinned one is refused, naming the first offender.
+- A plugin entry is one of two forms: a **published** specifier — a string
+  such as `docs-plugin-lti==0.1.0` (pip) or
+  `"@workspacecommons/docs-plugin-lti@0.1.0"` (npm), or a URL; or a **git
+  source** — a `git` URL, a `ref` (branch, tag or full commit SHA) and an
+  optional `subdirectory`.
+- Only published specifiers must pin exact content (`==x.y.z`, `@x.y.z`, or a
+  URL); an unpinned one is refused, naming the first offender. A git entry
+  deliberately carries no version string: its pin is the commit SHA its `ref`
+  resolves to on every run, and the image tag covers it.
+- `build` packs each git entry into `.builder/plugins/` (gitignored,
+  recreated on every run) in throwaway `node`/`python` containers — neither
+  npm nor pip is installed on the host — running `npm pack` (which executes
+  the package's own `prepack` script and yields a package that must already
+  ship transpiled JavaScript, since Docs does not compile plugins) or
+  `pip wheel --no-deps`. Published specifiers pass through unchanged and reach
+  the Docs build joined with the packed files.
 - `apps` lists the Django app names `smoke` must find served.
 - `registry` can stay empty; the `REGISTRY` environment variable wins whenever
   both are set, and `BUILDER_YAML` points `builder` at an alternate config
@@ -71,12 +100,15 @@ registry:                     # e.g. ghcr.io/<lowercase-owner>; REGISTRY env win
 usage). Every subcommand that acts needs a Docker installation;
 `plan`/`build`/`smoke` also need network access to `docs.repository`.
 
-- **`plan`** — preview without building. Resolves the Docs SHA, prints both
-  image names/tags and both plugin lists (with a warning when Docs is an
-  unreleased SHA), then runs `docker buildx bake --print` so you can review the
-  resolved build arguments and labels.
-- **`build`** — resolves the same inputs, then runs
-  `docker buildx bake --load` on the `default` group,
+- **`plan`** — preview without building. Resolves the Docs SHA and every git
+  plugin ref, prints both image names/tags and both plugin lists — published
+  specifiers as written, git sources as `<url>@<sha>#<subdirectory>`, so the
+  tag is exact without packing anything (with a warning when Docs is an
+  unreleased SHA) — then runs `docker buildx bake --print` so you can review
+  the resolved build arguments and labels.
+- **`build`** — resolves the same inputs, packs every git plugin entry into
+  `.builder/plugins/` (wiped first) in throwaway `node`/`python` containers,
+  then runs `docker buildx bake --load` on the `default` group,
   producing `docs-backend:<tag>` and `docs-frontend:<tag>`. The
   `org.opencontainers.image.source` label needs `GITHUB_REPOSITORY`
   (owner/repo, as GitHub CI sets it) or `SOURCE_URL`; `build` refuses to
@@ -112,13 +144,18 @@ Image names are fixed — `<REGISTRY>/docs-backend` and `<REGISTRY>/docs-fronten
 packages. The tag is computed from exact content and never moves:
 
 - `<hash>` = first 8 hex characters of `sha256(DOCS_SHA + BACKEND_PLUGINS +
-  FRONTEND_PLUGINS)`.
+  FRONTEND_PLUGINS)`, each list entry contributing its resolved form: a
+  published specifier as written, a git source as
+  `<url>@<sha>#<subdirectory>` (its `ref` resolved to a full SHA on every
+  run). Because these are the same resolved lists `plan` prints, the tag is
+  exact without a pack run.
 - Released semver: `<version>-<name>-<hash>`, with `+` replaced by `_`
   (Docker tags forbid `+`), e.g. `4.2.0-lti-3f9a1c2e`.
 - Unreleased SHA: `<first 7 hex of SHA>-<name>-<hash>`, e.g.
   `add4014-lti-3f9a1c2e`.
-- A moved Docs tag or an edited published pin changes the hash, producing a
-  new tag instead of silently reusing an old image.
+- A moved Docs tag, a moved git `ref` (a new SHA) or an edited published pin
+  changes the hash, producing a new tag instead of silently reusing an old
+  image.
 
 Worked example from the seed `builder.yaml` (name `lti`, backend
 `docs-plugin-lti==0.1.0`, frontend `@workspacecommons/docs-plugin-lti@0.1.0`,
@@ -160,8 +197,8 @@ plugin-list labels `com.<org>.backend-plugins`/`com.<org>.frontend-plugins`
 
 - **Edit `builder.yaml` directly.** Set `docs.version` to a new semver (the
   next run resolves the tag `v<version>`) or commit SHA, and/or change a
-  published pin — then run `build`/`smoke`/`push`. A new version, SHA or pin
-  yields a new tag, never an overwrite.
+  published pin or a git entry's `ref` — then run `build`/`smoke`/`push`. A
+  new version, SHA or pin yields a new tag, never an overwrite.
 - **Unpublished plugin.** Any specifier containing a URL is a valid pin: e.g.
   `plugins.backend: ["https://github.com/<owner>/<repo>/archive/<ref>.tar.gz"]`
   or a pip/npm tarball URL, `plugins.frontend:
@@ -176,6 +213,16 @@ These are open questions in the project's spec; nothing here resolves them.
   Docs — BuildKit fetches the remote context itself — and there is no
   credential passthrough, so `docs.repository` must be reachable without
   authentication from wherever the build runs.
+- `build` feeds the packed wheels/tarballs to both targets as a named
+  `plugins` build context, but the Docs build stage that consumes it is
+  owned by the upstream Docs fork: whether the Docs commit pinned in
+  `builder.yaml` actually has that stage is unverified from here (the brief
+  built this against a commit that does not match that pin), so a fork may
+  only discover it missing at build time.
+- The `yq` image and the `node`/`python` packing images
+  (`mikefarah/yq:4.44.3`, `node:24-alpine`, `python:3.14.8-alpine`) are
+  pinned by tag, not by digest; the packing tags follow the base tags Docs'
+  own Dockerfiles build from.
 - The label keys `org.opencontainers.image.revision`,
   `com.<org>.backend-plugins`, `com.<org>.frontend-plugins` and `unreleased`
   were carried over from Docs' earlier tooling and are not confirmed final.

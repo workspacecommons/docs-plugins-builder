@@ -3,5 +3,8 @@
 briefs/
 factory.config.json
 
+# Packed plugin artifacts, recreated fresh by every `./builder build` run
+.builder/plugins/
+
 # Optional plugin settings for ./builder smoke, may hold secrets
 docker/plugins.env

@@ -1,0 +1,116 @@
+# docs-plugins-builder
+
+Builds, verifies and publishes two Docker images — `docs-backend` and
+`docs-frontend` — that bundle a pinned version of La Suite Docs with an exact,
+pinned set of backend (pip) and frontend (npm) plugins, then pushes them to a
+container registry. The repository is meant to be forked: a fork edits
+`builder.yaml`, and everything else follows from it.
+
+## How it works
+
+- `builder.yaml` declares the composition: the Docs repository and version,
+  the two plugin lists, the Django app names and the registry. It is the only
+  file a fork edits.
+- `builder` reads that file through `yq` (run from a pinned Docker image, so a
+  fork needs no install beyond Docker), resolves the Docs version to a commit
+  SHA on every run, and exports everything the build needs.
+- `docker-bake.hcl` declares the builds: `backend` (root `Dockerfile`, target
+  `backend-production`) and `frontend` (`src/frontend/Dockerfile`, target
+  `frontend-production`), both from the remote context `<repo>#<sha>` (Docs is
+  never cloned). It computes nothing; every value arrives as an exported
+  variable.
+
+## `builder.yaml`
+
+```yaml
+name: lti                     # name of this image set, lowercase [a-z0-9-]
+docs:
+  repository: https://github.com/workspacecommons/docs.git
+  # A released Docs version (semver such as 4.2.0, resolved from the git tag
+  # v4.2.0). TEMPORARY: until the plugin system is released, a full commit
+  # SHA (40 hex characters) is accepted and builds that unreleased commit.
+  version: add4014204415bf85172fc469154f12e556c0abe
+plugins:
+  backend:                    # pip plugins, one entry per line
+    - docs-plugin-lti==0.1.0
+  frontend:                   # npm plugins, one entry per line
+    - "@workspacecommons/docs-plugin-lti@0.1.0"
+apps: [lti]                   # django app names, used by `smoke`
+registry:                     # e.g. ghcr.io/<lowercase-owner>; REGISTRY env wins
+```
+
+- `name` is embedded in the image tag (see below).
+- `docs.repository` is any git URL; `docs.version` is a released semver
+  (`x.y.z[-pre][+build]`, resolved from the peeled tag `v<version>`) or,
+  temporarily, a 40-hex commit SHA.
+- A plugin entry is a published specifier, a string such as
+  `docs-plugin-lti==0.1.0` (pip) or `"@workspacecommons/docs-plugin-lti@0.1.0"`
+  (npm), or a URL. It must pin exact content (`==x.y.z`, `@x.y.z`, or a URL);
+  an unpinned one is refused, naming the first offender.
+- `registry` can stay empty; the `REGISTRY` environment variable wins whenever
+  both are set, and `BUILDER_YAML` points `builder` at an alternate config
+  file.
+
+## Commands
+
+`./builder {plan}` (no arguments prints this
+usage). Every subcommand that acts needs a Docker installation;
+`plan`/`build`/`smoke` also need network access to `docs.repository`.
+
+- **`plan`** — preview without building. Resolves the Docs SHA, prints both
+  image names/tags and both plugin lists (with a warning when Docs is an
+  unreleased SHA), then runs `docker buildx bake --print` so you can review the
+  resolved build arguments and labels.
+
+## Image names and tags
+
+Image names are fixed — `<REGISTRY>/docs-backend` and `<REGISTRY>/docs-frontend`
+(no prefix when `REGISTRY` is empty), so a fork owns exactly two registry
+packages. The tag is computed from exact content and never moves:
+
+- `<hash>` = first 8 hex characters of `sha256(DOCS_SHA + BACKEND_PLUGINS +
+  FRONTEND_PLUGINS)`.
+- Released semver: `<version>-<name>-<hash>`, with `+` replaced by `_`
+  (Docker tags forbid `+`), e.g. `4.2.0-lti-3f9a1c2e`.
+- Unreleased SHA: `<first 7 hex of SHA>-<name>-<hash>`, e.g.
+  `add4014-lti-3f9a1c2e`.
+- A moved Docs tag or an edited published pin changes the hash, producing a
+  new tag instead of silently reusing an old image.
+
+Worked example from the seed `builder.yaml` (name `lti`, backend
+`docs-plugin-lti==0.1.0`, frontend `@workspacecommons/docs-plugin-lti@0.1.0`,
+Docs commit `add4014204415bf85172fc469154f12e556c0abe`):
+
+- `DOCS_SHA` = `add4014204415bf85172fc469154f12e556c0abe`
+- `hash` = `929ca8e5`
+- tag = `add4014-lti-929ca8e5`
+- images = `docs-backend:add4014-lti-929ca8e5` and
+  `docs-frontend:add4014-lti-929ca8e5`
+
+Once a released Docs version is set (say `4.2.0`), the same plugins give
+`4.2.0-lti-<hash>` where `<hash>` follows from the SHA `v4.2.0` resolved that
+run.
+
+The build arguments `DOCS_BACKEND_PLUGINS` and `DOCS_FRONTEND_PLUGINS` carry
+the plugin lists space-joined, and the images carry OCI labels: `source`
+(`GITHUB_REPOSITORY` wins over `SOURCE_URL` — GHCR links the package to that
+repository), `version` (the tag), `revision` (the Docs SHA), the two
+plugin-list labels `com.<org>.backend-plugins`/`com.<org>.frontend-plugins`
+(`<org>` from the Docs repository URL) and `unreleased=true` when
+`docs.version` is a SHA.
+
+## Known limits
+
+These are open questions in the project's spec; nothing here resolves them.
+
+- Private Docs repositories are not yet supported. `builder` never clones
+  Docs — BuildKit fetches the remote context itself — and there is no
+  credential passthrough, so `docs.repository` must be reachable without
+  authentication from wherever the build runs.
+- The label keys `org.opencontainers.image.revision`,
+  `com.<org>.backend-plugins`, `com.<org>.frontend-plugins` and `unreleased`
+  were carried over from Docs' earlier tooling and are not confirmed final.
+
+## License
+
+MIT — see `LICENSE`.

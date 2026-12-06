@@ -1,0 +1,155 @@
+#!/usr/bin/env bats
+
+# Runs from the pinned bats image, which has no docker socket and no
+# network, so it can only reach the pure helpers and the refusals that
+# exit before any docker/git/yq call; that boundary is all this file tests.
+
+setup() {
+  cd "$(dirname "$BATS_TEST_DIRNAME")" || exit
+  # shellcheck disable=SC1091
+  source ./builder
+}
+
+@test "released, prerelease and build-metadata semver classify as semver" {
+  local v
+  for v in '4.2.0' '4.2.0-rc1' '4.2.0+build'; do
+    run classify_docs_version "$v"
+    [ "$status" -eq 0 ]
+    [ "$output" == 'semver' ]
+  done
+}
+
+@test "a full 40-hex commit SHA classifies as sha" {
+  run classify_docs_version '0123456789abcdef0123456789abcdef01234567'
+  [ "$status" -eq 0 ]
+  [ "$output" == 'sha' ]
+}
+
+@test "anything else is refused, naming the offending value" {
+  run classify_docs_version 'not-a-version'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'not-a-version'* ]]
+}
+
+@test "exact pins (==version, @version, URL) are accepted; the first unversioned one is refused and named" {
+  run validate_plugin_pins 'docs-plugin-lti==0.1.0 docs-plugin-lti@0.1.0 @workspacecommons/docs-plugin-lti@0.1.0 https://example.com/docs-plugin-lti.tar.gz'
+  [ "$status" -eq 0 ]
+  run validate_plugin_pins ''
+  [ "$status" -eq 0 ]
+  run validate_plugin_pins 'docs-plugin-lti==0.1.0 docs-plugin-foo'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'docs-plugin-foo'* ]]
+}
+
+@test "compute_tag builds the content-hash tag, matching a sha256 of SHA plus both plugin lists" {
+  local docs_sha='1111111111111111111111111111111111111111'
+  local backend='docs-plugin-lti==0.1.0'
+  local frontend='@workspacecommons/docs-plugin-lti@0.1.0'
+  local expected
+  expected=$(printf '%s%s%s' "$docs_sha" "$backend" "$frontend" | sha256sum | cut -c1-8)
+  run compute_tag '4.2.0' "$docs_sha" 'lti' "$backend" "$frontend"
+  [ "$status" -eq 0 ]
+  [ "$output" == "4.2.0-lti-$expected" ]
+}
+
+@test "compute_tag renders build metadata with an underscore instead of '+' in the version part" {
+  local docs_sha='1111111111111111111111111111111111111111'
+  local backend='docs-plugin-lti==0.1.0'
+  local frontend='@workspacecommons/docs-plugin-lti@0.1.0'
+  local expected
+  expected=$(printf '%s%s%s' "$docs_sha" "$backend" "$frontend" | sha256sum | cut -c1-8)
+  run compute_tag '4.2.0+build' "$docs_sha" 'lti' "$backend" "$frontend"
+  [ "$status" -eq 0 ]
+  [ "$output" == "4.2.0_build-lti-$expected" ]
+}
+
+@test "compute_tag substitutes the first 7 hex of the SHA for an unreleased version" {
+  local docs_sha='1111111111111111111111111111111111111111'
+  local backend='docs-plugin-lti==0.1.0'
+  local frontend='@workspacecommons/docs-plugin-lti@0.1.0'
+  local expected
+  expected=$(printf '%s%s%s' "$docs_sha" "$backend" "$frontend" | sha256sum | cut -c1-8)
+  run compute_tag "$docs_sha" "$docs_sha" 'lti' "$backend" "$frontend"
+  [ "$status" -eq 0 ]
+  [ "$output" == "1111111-lti-$expected" ]
+}
+
+@test "classify_git_ref tells a 40-hex commit SHA (fetch path, ls-remote skipped) from a branch, tag or short SHA (ls-remote path)" {
+  run classify_git_ref '0123456789abcdef0123456789abcdef01234567'
+  [ "$output" == 'sha' ]
+  local ref
+  for ref in main v1.2.3 'feature/x' '0123456789abcdef0123456789abcdef0123456' '0123456789ABCDEF0123456789ABCDEF01234567'; do
+    run classify_git_ref "$ref"
+    [ "$output" == 'ref' ]
+  done
+}
+
+@test "docs_org extracts the org from https, ssh and scp-style URLs" {
+  run docs_org 'https://github.com/workspacecommons/docs.git'
+  [ "$output" == 'workspacecommons' ]
+  run docs_org 'git@github.com:workspacecommons/docs.git'
+  [ "$output" == 'workspacecommons' ]
+  run docs_org 'ssh://git@github.com/workspacecommons/docs.git'
+  [ "$output" == 'workspacecommons' ]
+}
+
+@test "usage without arguments lists the plan subcommand and never lock" {
+  run ./builder
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'plan'* ]]
+  [[ "$output" != *lock* ]]
+}
+
+@test "an unknown subcommand, including the retired lock, is refused with usage" {
+  local sub
+  for sub in bogus lock 'lock --check'; do
+    run ./builder "$sub"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *'plan'* ]]
+  done
+}
+
+@test "resolve_source_url: GITHUB_REPOSITORY outranks SOURCE_URL, SOURCE_URL is used alone, both unset yields empty" {
+  GITHUB_REPOSITORY='someorg/somefork' SOURCE_URL='https://example.com/ignored' run resolve_source_url
+  [ "$output" == 'https://github.com/someorg/somefork' ]
+  unset GITHUB_REPOSITORY
+  SOURCE_URL='https://example.com/fork' run resolve_source_url
+  [ "$output" == 'https://example.com/fork' ]
+  unset SOURCE_URL
+  run resolve_source_url
+  [ "$output" == '' ]
+}
+
+@test "a missing builder.yaml is refused before any yq or git call" {
+  export BUILDER_YAML="$BATS_TEST_TMPDIR/missing.yaml"
+  run ./builder plan
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'missing.yaml not found'* ]]
+}
+
+@test "builder and each file of lib/ stay under the 400-line budget" {
+  local file lines
+  for file in ./builder lib/*.sh; do
+    lines=$(wc -l < "$file")
+    [ "$lines" -lt 400 ] || { echo "$file has $lines lines" >&2; return 1; }
+  done
+}
+
+@test "no stale builder.env, builder.lock, or tests/run.sh remain at the repository root" {
+  [ ! -e builder.env ]
+  [ ! -e builder.lock ]
+  [ ! -e tests/run.sh ]
+}
+
+@test "LICENSE is present at the repository root and is the MIT license" {
+  [ -f LICENSE ]
+  run head -1 LICENSE
+  [ "$output" == 'MIT License' ]
+}
+
+@test "compute_tag matches the README's worked example (published pins, an unreleased Docs commit)" {
+  run compute_tag add4014204415bf85172fc469154f12e556c0abe add4014204415bf85172fc469154f12e556c0abe lti \
+    'docs-plugin-lti==0.1.0' '@workspacecommons/docs-plugin-lti@0.1.0'
+  [ "$status" -eq 0 ]
+  [ "$output" == 'add4014-lti-929ca8e5' ]
+}

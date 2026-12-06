@@ -1,0 +1,71 @@
+# Every value below is exported by ./builder; tag, hash and label-value
+# computation stays in the script, so the bake file contains none of it.
+variable "DOCS_REPOSITORY" {}
+variable "DOCS_SHA" {}
+variable "BACKEND_PLUGINS" {}
+variable "FRONTEND_PLUGINS" {}
+variable "REGISTRY" {}
+variable "TAG" {}
+variable "VERSION" {}
+variable "SOURCE_URL" {}
+variable "UNRELEASED" {}
+variable "NAME" {}
+
+# The plugin-list label keys embed the Docs repository owner (the <org> in
+# com.<org>.backend-plugins), accepting the same https://, ssh:// and
+# scp-like URL forms docs_org handles in ./builder.
+function "docs_org" {
+  params = [url]
+  result = element(
+    split(
+      "/",
+      replace(
+        element(
+          split("@", trimprefix(trimprefix(url, "https://"), "ssh://")),
+          length(split("@", trimprefix(trimprefix(url, "https://"), "ssh://"))) - 1,
+        ),
+        ":",
+        "/",
+      ),
+    ),
+    1,
+  )
+}
+
+group "default" {
+  targets = ["backend", "frontend"]
+}
+
+target "backend" {
+  context = "${DOCS_REPOSITORY}#${DOCS_SHA}"
+  target  = "backend-production"
+  args = {
+    DOCS_BACKEND_PLUGINS = "${BACKEND_PLUGINS}"
+  }
+  tags = ["${REGISTRY}${REGISTRY != "" ? "/" : ""}docs-backend:${TAG}"]
+  labels = merge({
+    "org.opencontainers.image.source"   = "${SOURCE_URL}"
+    "org.opencontainers.image.version"  = "${TAG}"
+    "org.opencontainers.image.revision" = "${DOCS_SHA}"
+    "com.${docs_org(DOCS_REPOSITORY)}.backend-plugins"  = "${BACKEND_PLUGINS}"
+    "com.${docs_org(DOCS_REPOSITORY)}.frontend-plugins" = "${FRONTEND_PLUGINS}"
+  }, UNRELEASED != "" ? { "unreleased" = "true" } : {})
+}
+
+# Docs keeps a separate frontend Dockerfile; the backend uses the root one.
+target "frontend" {
+  context    = "${DOCS_REPOSITORY}#${DOCS_SHA}"
+  dockerfile = "src/frontend/Dockerfile"
+  target     = "frontend-production"
+  args = {
+    DOCS_FRONTEND_PLUGINS = "${FRONTEND_PLUGINS}"
+  }
+  tags = ["${REGISTRY}${REGISTRY != "" ? "/" : ""}docs-frontend:${TAG}"]
+  labels = merge({
+    "org.opencontainers.image.source"   = "${SOURCE_URL}"
+    "org.opencontainers.image.version"  = "${TAG}"
+    "org.opencontainers.image.revision" = "${DOCS_SHA}"
+    "com.${docs_org(DOCS_REPOSITORY)}.backend-plugins"  = "${BACKEND_PLUGINS}"
+    "com.${docs_org(DOCS_REPOSITORY)}.frontend-plugins" = "${FRONTEND_PLUGINS}"
+  }, UNRELEASED != "" ? { "unreleased" = "true" } : {})
+}

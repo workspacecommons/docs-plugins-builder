@@ -12,7 +12,7 @@ source lib/pure.sh
 # shellcheck source=lib/sources.sh
 source lib/sources.sh
 
-usage() { printf 'Usage: ./builder {plan}\n' >&2; }
+usage() { printf 'Usage: ./builder {plan | build}\n' >&2; }
 
 # Resolve the Docs commit, compute the tag and export every variable
 # docker-bake.hcl consumes, once for plan and build so the two commands
@@ -49,10 +49,29 @@ plan() {
   docker buildx bake --print -f docker-bake.hcl
 }
 
+# Never clone: BuildKit fetches the remote context itself. docker-bake.hcl
+# declares the targets, labels and tags; the script supplies them as the
+# exported variables above and runs the whole build in one bake call.
+build() {
+  local backend_image frontend_image
+  prepare_bake || return 1
+  SOURCE_URL=$(resolve_source_url)
+  export SOURCE_URL
+  if [[ -z "$SOURCE_URL" ]]; then
+    printf 'error: set GITHUB_REPOSITORY or SOURCE_URL to label org.opencontainers.image.source\n' >&2
+    return 1
+  fi
+  docker buildx bake --load -f docker-bake.hcl default
+  backend_image="${REGISTRY:+$REGISTRY/}docs-backend:${TAG}"
+  frontend_image="${REGISTRY:+$REGISTRY/}docs-frontend:${TAG}"
+  printf 'built %s and %s\n' "$backend_image" "$frontend_image"
+}
+
 # Dispatch only when executed, so the bats suite can source the helpers.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   case "${1:-}" in
     plan) plan ;;
+    build) build ;;
     *) usage && exit 1 ;;
   esac
 fi

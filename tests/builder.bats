@@ -93,10 +93,10 @@ setup() {
   [ "$output" == 'workspacecommons' ]
 }
 
-@test "usage without arguments lists the plan subcommand and never lock" {
+@test "usage without arguments lists the two subcommands and never lock" {
   run ./builder
   [ "$status" -eq 1 ]
-  [[ "$output" == *'plan'* ]]
+  [[ "$output" == *'plan | build'* ]]
   [[ "$output" != *lock* ]]
 }
 
@@ -105,7 +105,7 @@ setup() {
   for sub in bogus lock 'lock --check'; do
     run ./builder "$sub"
     [ "$status" -eq 1 ]
-    [[ "$output" == *'plan'* ]]
+    [[ "$output" == *'plan | build'* ]]
   done
 }
 

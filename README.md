@@ -53,7 +53,7 @@ registry:                     # e.g. ghcr.io/<lowercase-owner>; REGISTRY env win
 
 ## Commands
 
-`./builder {plan}` (no arguments prints this
+`./builder {plan | build}` (no arguments prints this
 usage). Every subcommand that acts needs a Docker installation;
 `plan`/`build`/`smoke` also need network access to `docs.repository`.
 
@@ -61,6 +61,12 @@ usage). Every subcommand that acts needs a Docker installation;
   image names/tags and both plugin lists (with a warning when Docs is an
   unreleased SHA), then runs `docker buildx bake --print` so you can review the
   resolved build arguments and labels.
+- **`build`** — resolves the same inputs, then runs
+  `docker buildx bake --load` on the `default` group,
+  producing `docs-backend:<tag>` and `docs-frontend:<tag>`. The
+  `org.opencontainers.image.source` label needs `GITHUB_REPOSITORY`
+  (owner/repo, as GitHub CI sets it) or `SOURCE_URL`; `build` refuses to
+  start when neither is set.
 
 ## Image names and tags
 

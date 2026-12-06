@@ -14,9 +14,11 @@ yaml() {
 # Joins one plugin list (yq emits each entry as compact JSON, one per line)
 # into the space-separated token string the bake args and the tag hash
 # share: published specifiers pass through verbatim, git entries become
-# <url>@<sha>#<subdirectory> with the ref resolved on every run. Only
-# published tokens are pin-checked: a git ref pins by the SHA it resolves
-# to, not by a version string.
+# <url>@<sha>#<subdirectory> with the ref resolved on every run, local
+# entries a sha256 of their files. Only published tokens are pin-checked:
+# a git ref pins by the SHA it resolves to and a local folder by its
+# content digest, not by a version string, so the relaxation lives here
+# instead of inside validate_plugin_pins.
 read_plugins() {
   local list="$1" entry kind url ref sha subdir token out="" pins=""
   while IFS= read -r entry; do
@@ -38,11 +40,31 @@ read_plugins() {
           token="$token#$subdir"
         fi
         ;;
+      local)
+        path=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' <<< "$entry")
+        subdir=$(sed -n 's/.*"subdirectory":"\([^"]*\)".*/\1/p' <<< "$entry")
+        token=$(hash_local_plugin "$path" "$subdir") || return 1
+        ;;
     esac
     out="$out $token"
   done < <(yaml -o=json -I 0 "$list // [] | .[]")
   validate_plugin_pins "${pins# }" || return 1
   printf '%s\n' "${out# }"
+}
+
+# Prints the path of every local source in one plugin list, one per line,
+# mirroring read_plugins' per-entry dispatch: a local entry must be
+# recognized where its keys are visible, its resolved content hash alone
+# gives no clue.
+local_plugin_paths() {
+  local list="$1" entry kind path
+  while IFS= read -r entry; do
+    kind=$(classify_plugin_entry "$entry") || return 1
+    if [[ "$kind" == local ]]; then
+      path=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' <<< "$entry")
+      printf '%s\n' "$path"
+    fi
+  done < <(yaml -o=json -I 0 "$list // [] | .[]")
 }
 
 load_env() {
@@ -52,6 +74,10 @@ load_env() {
   DOCS_VERSION=$(yaml '.docs.version // ""')
   BACKEND_PLUGINS=$(read_plugins '.plugins.backend') || return 1
   FRONTEND_PLUGINS=$(read_plugins '.plugins.frontend') || return 1
+  # A local plugin packs from an unversioned folder, so push refuses such a
+  # build before login; the paths are flag and refusal text in one, kept
+  # apart from UNRELEASED so the two refuse conditions never merge.
+  LOCAL_PLUGINS=$({ local_plugin_paths '.plugins.backend'; local_plugin_paths '.plugins.frontend'; } | tr '\n' ' ') || return 1
   PLUGIN_APPS=$(yaml '.apps // [] | join(" ")')
   # REGISTRY exported in the calling environment (CI) outranks the file.
   if [[ ! -v REGISTRY ]]; then
@@ -60,7 +86,7 @@ load_env() {
   [[ -n "$NAME" ]] || { printf 'error: %s is missing "name"\n' "$CONFIG_FILE" >&2; return 1; }
   [[ -n "$DOCS_REPOSITORY" ]] || { printf 'error: %s is missing "docs.repository"\n' "$CONFIG_FILE" >&2; return 1; }
   classify_docs_version "$DOCS_VERSION" > /dev/null
-  export NAME DOCS_REPOSITORY DOCS_VERSION BACKEND_PLUGINS FRONTEND_PLUGINS PLUGIN_APPS REGISTRY
+  export NAME DOCS_REPOSITORY DOCS_VERSION BACKEND_PLUGINS FRONTEND_PLUGINS PLUGIN_APPS REGISTRY LOCAL_PLUGINS
 }
 
 # Resolves <ref> in <repo> to a full commit SHA: a bare 40-hex value is
@@ -124,6 +150,18 @@ pack_plugin_list() {
         tmp=$(materialize_git_source "$url" "$sha" "$subdir") || return 1
         src="$tmp${subdir:+/$subdir}"
         args="$args $(pack_plugin_source "$src" "$kind")" || { rm -rf "$tmp"; return 1; }
+        rm -rf "$tmp"
+        ;;
+      local)
+        path=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' <<< "$entry")
+        subdir=$(sed -n 's/.*"subdirectory":"\([^"]*\)".*/\1/p' <<< "$entry")
+        src=$(local_plugin_path "$path" "$subdir") || return 1
+        # npm pack and pip wheel write build metadata into their source, so
+        # a local plugin packs from a throwaway copy, never in place.
+        tmp=$(mktemp -d)
+        tar -C "$src" --exclude=.git --exclude=node_modules -cf - . \
+          | tar -C "$tmp" -xf - || { rm -rf "$tmp"; return 1; }
+        args="$args $(pack_plugin_source "$tmp" "$kind")" || { rm -rf "$tmp"; return 1; }
         rm -rf "$tmp"
         ;;
     esac

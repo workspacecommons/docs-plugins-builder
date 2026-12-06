@@ -9,6 +9,7 @@ variable "TAG" {}
 variable "VERSION" {}
 variable "SOURCE_URL" {}
 variable "UNRELEASED" {}
+variable "LOCAL_PLUGINS" {}
 variable "NAME" {}
 
 # The plugin-list label keys embed the Docs repository owner (the <org> in
@@ -54,7 +55,8 @@ target "backend" {
     "org.opencontainers.image.revision" = "${DOCS_SHA}"
     "com.${docs_org(DOCS_REPOSITORY)}.backend-plugins"  = "${BACKEND_PLUGINS}"
     "com.${docs_org(DOCS_REPOSITORY)}.frontend-plugins" = "${FRONTEND_PLUGINS}"
-  }, UNRELEASED != "" ? { "unreleased" = "true" } : {})
+  }, UNRELEASED != "" ? { "unreleased" = "true" } : {},
+  LOCAL_PLUGINS != "" ? { "local-plugins" = "true" } : {})
 }
 
 # Docs keeps a separate frontend Dockerfile; the backend uses the root one.
@@ -75,7 +77,8 @@ target "frontend" {
     "org.opencontainers.image.revision" = "${DOCS_SHA}"
     "com.${docs_org(DOCS_REPOSITORY)}.backend-plugins"  = "${BACKEND_PLUGINS}"
     "com.${docs_org(DOCS_REPOSITORY)}.frontend-plugins" = "${FRONTEND_PLUGINS}"
-  }, UNRELEASED != "" ? { "unreleased" = "true" } : {})
+  }, UNRELEASED != "" ? { "unreleased" = "true" } : {},
+  LOCAL_PLUGINS != "" ? { "local-plugins" = "true" } : {})
 }
 
 # ./builder test needs the same context and plugins as the production

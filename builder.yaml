@@ -6,13 +6,16 @@ docs:
   # SHA (40 hex characters) is accepted and builds that unreleased commit.
   version: add4014204415bf85172fc469154f12e556c0abe
 plugins:
-  # Each plugin is one of two forms, mixed freely within the same list:
+  # Each plugin is one of three forms, mixed freely within the same list:
   #   - docs-plugin-lti==0.1.0                       published pin
   #   - git: https://github.com/org/docs-plugin.git  any ref: branch, tag
   #     ref: main                                    or 40-hex commit SHA
   #     subdirectory: plugins/lti                    optional path inside
-  # A git ref pins by the SHA it resolves to, so it carries no version string;
-  # only published specifiers must pin ==version / @version / URL exactly.
+  #   - path: ../local-plugin                        relative to this file
+  #     subdirectory: packages/lti                   optional path inside
+  # A git ref pins by the SHA it resolves to, a local folder by a hash of
+  # its tracked content, so neither carries a version string; only published
+  # specifiers must pin ==version / @version / URL exactly.
   backend:                    # pip specifiers, one per line
     - docs-plugin-lti==0.1.0
   frontend:                   # npm specifiers, one per line

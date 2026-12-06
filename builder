@@ -36,7 +36,7 @@ prepare_bake() {
   kind=$(classify_docs_version "$DOCS_VERSION") || return 1
   [[ "$kind" == sha ]] && UNRELEASED="$DOCS_SHA"
   export DOCS_REPOSITORY DOCS_SHA BACKEND_PLUGINS FRONTEND_PLUGINS \
-    REGISTRY TAG VERSION SOURCE_URL UNRELEASED NAME
+    REGISTRY TAG VERSION SOURCE_URL UNRELEASED NAME LOCAL_PLUGINS
 }
 
 # Preview of `build`'s inputs; run it before spending time on a docker build.
@@ -127,6 +127,13 @@ push() {
     return 1
   fi
   prepare_bake || return 1
+  # A local plugin packs from an unversioned folder, so the image cannot be
+  # reproduced later; refuse before login, which an unreleased but pinned
+  # Docs SHA does not trigger.
+  if [[ -n "$LOCAL_PLUGINS" ]]; then
+    printf 'error: refusing to push a build containing local plugin source(s): %s\n' "$LOCAL_PLUGINS" >&2
+    return 1
+  fi
   backend_image="${REGISTRY:+$REGISTRY/}docs-backend:${TAG}"
   frontend_image="${REGISTRY:+$REGISTRY/}docs-frontend:${TAG}"
   if [[ -n "${REGISTRY_USERNAME:-}" ]]; then

@@ -13,8 +13,8 @@ container registry. The repository is meant to be forked: a fork edits
   file a fork edits.
 - `builder` reads that file through `yq` (run from a pinned Docker image, so a
   fork needs no install beyond Docker), resolves the Docs version and each git
-  plugin `ref` to a commit SHA on every run, and exports everything the build
-  needs.
+  plugin `ref` to a commit SHA and hashes local plugin folders on every run,
+  and exports everything the build needs.
 - `docker-bake.hcl` declares the builds: `backend` (root `Dockerfile`, target
   `backend-production`) and `frontend` (`src/frontend/Dockerfile`, target
   `frontend-production`), both from the remote context `<repo>#<sha>` (Docs is
@@ -53,7 +53,7 @@ apps: [lti]                   # django app names, used by `smoke`
 registry:                     # e.g. ghcr.io/<lowercase-owner>; REGISTRY env wins
 ```
 
-A plugin may also come from a git repository:
+The three plugin entry forms, mixed freely within the same list:
 
 ```yaml
 plugins:
@@ -62,6 +62,8 @@ plugins:
     - git: https://github.com/org/docs-plugin.git  # git source
       ref: main                                    # branch, tag or SHA
       subdirectory: backend                        # optional
+    - path: ../local-plugin                        # folder, relative to this file
+      subdirectory: packages/lti                   # optional
   frontend:
     - "@workspacecommons/docs-plugin-lti@0.1.0"
     - git: https://github.com/org/docs-plugin.git
@@ -73,16 +75,18 @@ plugins:
 - `docs.repository` is any git URL; `docs.version` is a released semver
   (`x.y.z[-pre][+build]`, resolved from the peeled tag `v<version>`) or,
   temporarily, a 40-hex commit SHA.
-- A plugin entry is one of two forms: a **published** specifier — a string
+- A plugin entry is one of three forms: a **published** specifier — a string
   such as `docs-plugin-lti==0.1.0` (pip) or
-  `"@workspacecommons/docs-plugin-lti@0.1.0"` (npm), or a URL; or a **git
+  `"@workspacecommons/docs-plugin-lti@0.1.0"` (npm), or a URL; a **git
   source** — a `git` URL, a `ref` (branch, tag or full commit SHA) and an
-  optional `subdirectory`.
+  optional `subdirectory`; or a **local source** — a `path` to a folder,
+  relative to this file, and an optional `subdirectory`.
 - Only published specifiers must pin exact content (`==x.y.z`, `@x.y.z`, or a
-  URL); an unpinned one is refused, naming the first offender. A git entry
-  deliberately carries no version string: its pin is the commit SHA its `ref`
-  resolves to on every run, and the image tag covers it.
-- `build` packs each git entry into `.builder/plugins/` (gitignored,
+  URL); an unpinned one is refused, naming the first offender. A git or local
+  entry deliberately carries no version string: its pin is the commit SHA its
+  `ref` resolves to on every run, or a hash of its folder's tracked files
+  (`git` and `node_modules` excluded), and the image tag covers both.
+- `build` packs each git or local entry into `.builder/plugins/` (gitignored,
   recreated on every run) in throwaway `node`/`python` containers — neither
   npm nor pip is installed on the host — running `npm pack` (which executes
   the package's own `prepack` script and yields a package that must already
@@ -102,13 +106,14 @@ usage). Every subcommand that acts needs a Docker installation;
 
 - **`plan`** — preview without building. Resolves the Docs SHA and every git
   plugin ref, prints both image names/tags and both plugin lists — published
-  specifiers as written, git sources as `<url>@<sha>#<subdirectory>`, so the
-  tag is exact without packing anything (with a warning when Docs is an
-  unreleased SHA) — then runs `docker buildx bake --print` so you can review
-  the resolved build arguments and labels.
-- **`build`** — resolves the same inputs, packs every git plugin entry into
-  `.builder/plugins/` (wiped first) in throwaway `node`/`python` containers,
-  then runs `docker buildx bake --load` on the `default` group,
+  specifiers as written, git sources as `<url>@<sha>#<subdirectory>` and
+  local sources as their folder-content hash, so the tag is exact without
+  packing anything (with a warning when Docs is an unreleased SHA) — then
+  runs `docker buildx bake --print` so you can review the resolved build
+  arguments and labels.
+- **`build`** — resolves the same inputs, packs every git and local plugin
+  entry into `.builder/plugins/` (wiped first) in throwaway `node`/`python`
+  containers, then runs `docker buildx bake --load` on the `default` group,
   producing `docs-backend:<tag>` and `docs-frontend:<tag>`. The
   `org.opencontainers.image.source` label needs `GITHUB_REPOSITORY`
   (owner/repo, as GitHub CI sets it) or `SOURCE_URL`; `build` refuses to
@@ -135,7 +140,11 @@ usage). Every subcommand that acts needs a Docker installation;
   both are set, or uses the `docker login` you already did by hand when neither
   is, and pushes the exact two images `smoke` just verified, then prints a Helm
   values snippet for them. Refuses before any Docker call when `REGISTRY` is
-  empty or only one of the two credentials is set.
+  empty or only one of the two credentials is set, and refuses — before `docker login` —
+  a build containing a local plugin source, naming the offending `path`s: a
+  folder's content cannot be reproduced later. That refusal is separate from
+  the unreleased-Docs-SHA state, which only labels the images
+  `unreleased=true` and never blocks a push.
 
 ## Image names and tags
 
@@ -147,15 +156,16 @@ packages. The tag is computed from exact content and never moves:
   FRONTEND_PLUGINS)`, each list entry contributing its resolved form: a
   published specifier as written, a git source as
   `<url>@<sha>#<subdirectory>` (its `ref` resolved to a full SHA on every
-  run). Because these are the same resolved lists `plan` prints, the tag is
-  exact without a pack run.
+  run) and a local source as a sha256 of its folder's tracked files (sorted,
+  `.git` and `node_modules` excluded). Because these are the same resolved
+  lists `plan` prints, the tag is exact without a pack run.
 - Released semver: `<version>-<name>-<hash>`, with `+` replaced by `_`
   (Docker tags forbid `+`), e.g. `4.2.0-lti-3f9a1c2e`.
 - Unreleased SHA: `<first 7 hex of SHA>-<name>-<hash>`, e.g.
   `add4014-lti-3f9a1c2e`.
-- A moved Docs tag, a moved git `ref` (a new SHA) or an edited published pin
-  changes the hash, producing a new tag instead of silently reusing an old
-  image.
+- A moved Docs tag, a moved git `ref` (a new SHA), an edited published pin,
+  or a changed file in a local folder all change the hash, producing a new
+  tag instead of silently reusing an old image.
 
 Worked example from the seed `builder.yaml` (name `lti`, backend
 `docs-plugin-lti==0.1.0`, frontend `@workspacecommons/docs-plugin-lti@0.1.0`,
@@ -176,8 +186,9 @@ the plugin lists space-joined, and the images carry OCI labels: `source`
 (`GITHUB_REPOSITORY` wins over `SOURCE_URL` — GHCR links the package to that
 repository), `version` (the tag), `revision` (the Docs SHA), the two
 plugin-list labels `com.<org>.backend-plugins`/`com.<org>.frontend-plugins`
-(`<org>` from the Docs repository URL) and `unreleased=true` when
-`docs.version` is a SHA.
+(`<org>` from the Docs repository URL), `unreleased=true` when
+`docs.version` is a SHA, and `local-plugins=true` when either list has a
+local source.
 
 ## Forking and publishing
 
@@ -197,8 +208,9 @@ plugin-list labels `com.<org>.backend-plugins`/`com.<org>.frontend-plugins`
 
 - **Edit `builder.yaml` directly.** Set `docs.version` to a new semver (the
   next run resolves the tag `v<version>`) or commit SHA, and/or change a
-  published pin or a git entry's `ref` — then run `build`/`smoke`/`push`. A
-  new version, SHA or pin yields a new tag, never an overwrite.
+  published pin, a git entry's `ref`, or the files of a local folder — then
+  run `build`/`smoke`/`push`. A new version, SHA, pin or folder content yields
+  a new tag, never an overwrite.
 - **Unpublished plugin.** Any specifier containing a URL is a valid pin: e.g.
   `plugins.backend: ["https://github.com/<owner>/<repo>/archive/<ref>.tar.gz"]`
   or a pip/npm tarball URL, `plugins.frontend:

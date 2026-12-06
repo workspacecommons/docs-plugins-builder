@@ -41,19 +41,26 @@ setup() {
   [[ "$output" == *'docs-plugin-foo'* ]]
 }
 
-@test "classify_plugin_entry tells a bare published specifier from a git map" {
+@test "classify_plugin_entry tells a bare published specifier, a git map and a path map apart" {
   run classify_plugin_entry 'docs-plugin-lti==0.1.0'
   [ "$status" -eq 0 ]
   [ "$output" == 'published' ]
   run classify_plugin_entry '{"git":"https://github.com/org/docs-plugin.git","ref":"main","subdirectory":"plugins/lti"}'
   [ "$status" -eq 0 ]
   [ "$output" == 'git' ]
+  run classify_plugin_entry '{"path":"../local-plugin","subdirectory":"packages/lti"}'
+  [ "$status" -eq 0 ]
+  [ "$output" == 'local' ]
 }
 
-@test "classify_plugin_entry refuses an object without a git key, naming it" {
+@test "classify_plugin_entry refuses an entry carrying both git and path, or neither, naming it" {
+  run classify_plugin_entry '{"git":"https://github.com/org/docs-plugin.git","path":"../local-plugin"}'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'both a git and a path key'* ]]
+  [[ "$output" == *'docs-plugin.git'* ]]
   run classify_plugin_entry '{"ref":"main","subdirectory":"plugins/lti"}'
   [ "$status" -eq 1 ]
-  [[ "$output" == *'neither a pinned specifier nor a git map'* ]]
+  [[ "$output" == *'neither a pinned specifier nor a git or path map'* ]]
   [[ "$output" == *'"ref":"main"'* ]]
 }
 
@@ -189,6 +196,61 @@ setup() {
   [ "$output" == 'MIT License' ]
 }
 
+@test "hash_local_plugin hashes tracked files, ignoring .git/node_modules, stable across runs, changing when content changes" {
+  local plugin="$BATS_TEST_TMPDIR/plugin" first second
+  mkdir -p "$plugin/sub" "$plugin/.git" "$plugin/node_modules"
+  echo 'hello' > "$plugin/a.txt"
+  echo 'world' > "$plugin/sub/b.txt"
+  echo 'ref: refs/heads/main' > "$plugin/.git/HEAD"
+  echo 'console.log(1)' > "$plugin/node_modules/x.js"
+  CONFIG_FILE="$BATS_TEST_TMPDIR/builder.yaml"
+
+  run hash_local_plugin plugin
+  [ "$status" -eq 0 ]
+  first="$output"
+  run hash_local_plugin plugin
+  [ "$status" -eq 0 ]
+  [ "$output" == "$first" ]
+
+  echo 'changed under .git and node_modules' > "$plugin/.git/HEAD"
+  echo 'changed too' > "$plugin/node_modules/x.js"
+  run hash_local_plugin plugin
+  [ "$status" -eq 0 ]
+  [ "$output" == "$first" ]
+
+  echo 'hello, changed' > "$plugin/a.txt"
+  run hash_local_plugin plugin
+  [ "$status" -eq 0 ]
+  second="$output"
+  [ "$second" != "$first" ]
+}
+
+@test "hash_local_plugin with a subdirectory hashes only that subtree, differing from the whole folder's hash" {
+  local plugin="$BATS_TEST_TMPDIR/plugin-sub" whole sub
+  mkdir -p "$plugin/sub"
+  echo 'hello' > "$plugin/a.txt"
+  echo 'world' > "$plugin/sub/b.txt"
+  CONFIG_FILE="$BATS_TEST_TMPDIR/builder.yaml"
+
+  run hash_local_plugin plugin-sub
+  [ "$status" -eq 0 ]
+  whole="$output"
+  run hash_local_plugin plugin-sub sub
+  [ "$status" -eq 0 ]
+  sub="$output"
+  [ "$sub" != "$whole" ]
+}
+
+@test "hash_local_plugin refuses an empty path or a folder that does not exist, naming it" {
+  CONFIG_FILE="$BATS_TEST_TMPDIR/builder.yaml"
+  run hash_local_plugin ''
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'empty path'* ]]
+  run hash_local_plugin 'does-not-exist'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'does-not-exist'* ]]
+}
+
 @test "compute_tag changes when a resolved git plugin token's <url>@<sha>#<subdirectory> SHA changes" {
   local docs_sha='1111111111111111111111111111111111111111'
   local backend_before='docs-plugin-lti==0.1.0 https://github.com/org/docs-plugin.git@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#plugins/lti'
@@ -211,6 +273,17 @@ setup() {
     'docs-plugin-lti==0.1.0' '@workspacecommons/docs-plugin-lti@0.1.0'
   [ "$status" -eq 0 ]
   [ "$output" == 'add4014-lti-929ca8e5' ]
+}
+
+@test "local_plugin_path uses an absolute path as it is and resolves a relative one against builder.yaml" {
+  local dir="$BATS_TEST_TMPDIR/plugins/lti"
+  mkdir -p "$dir/backend"
+  CONFIG_FILE="$BATS_TEST_TMPDIR/builder.yaml" run local_plugin_path "$dir" backend
+  [ "$status" -eq 0 ]
+  [ "$output" == "$dir/backend" ]
+  CONFIG_FILE="$BATS_TEST_TMPDIR/builder.yaml" run local_plugin_path "plugins/lti" backend
+  [ "$status" -eq 0 ]
+  [ "$output" == "$BATS_TEST_TMPDIR/plugins/lti/backend" ]
 }
 
 @test "registry_login_hint names both ways to authenticate and the registry host" {

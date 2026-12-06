@@ -36,19 +36,31 @@ validate_plugin_pins() {
 }
 
 # Tells one plugin entry apart: a bare string is a published specifier, an
-# object with a git key is a git source; any other object is refused and
-# named. It reads the compact JSON yq emits per entry.
+# object with a git key is a git source, one with a path key a local source;
+# an object with both keys, or with neither, is refused and named; it reads
+# the compact JSON yq emits per entry, so only two key-presence checks run
+# here.
 classify_plugin_entry() {
-  local entry="$1"
+  local entry="$1" has_git=no has_path=no
   if [[ "$entry" != '{'* ]]; then
     printf 'published\n'
     return
   fi
-  if [[ "$entry" =~ \"git\"[[:space:]]*: ]]; then
+  [[ "$entry" =~ \"git\"[[:space:]]*: ]] && has_git=yes
+  [[ "$entry" =~ \"path\"[[:space:]]*: ]] && has_path=yes
+  if [[ "$has_git" == yes && "$has_path" == yes ]]; then
+    printf 'error: plugin entry %s carries both a git and a path key\n' "$entry" >&2
+    return 1
+  fi
+  if [[ "$has_git" == yes ]]; then
     printf 'git\n'
     return
   fi
-  printf 'error: plugin entry %s is neither a pinned specifier nor a git map\n' "$entry" >&2
+  if [[ "$has_path" == yes ]]; then
+    printf 'local\n'
+    return
+  fi
+  printf 'error: plugin entry %s is neither a pinned specifier nor a git or path map\n' "$entry" >&2
   return 1
 }
 
@@ -66,6 +78,41 @@ compute_tag() {
   else
     printf '%s-%s-%s\n' "${docs_sha:0:7}" "$name" "$hash"
   fi
+}
+
+# The host folder of a local plugin source: path and optional subdirectory
+# resolved against the directory of builder.yaml (CONFIG_FILE) unless the path
+# is absolute, refused if
+# empty or missing. hash_local_plugin and the build-time packing share it,
+# so the folder the tag hashes is the folder packed into the image.
+local_plugin_path() {
+  local path="$1" subdir="${2:-}" base root
+  [[ -n "$path" ]] || { printf 'error: local plugin source has an empty path\n' >&2; return 1; }
+  base=$(dirname "$CONFIG_FILE")
+  [[ "$base" == /* ]] || base="$PWD/$base"
+  if [[ "$path" == /* ]]; then root="$path"; else root="$base/$path"; fi
+  [[ -n "$subdir" ]] && root="$root/$subdir"
+  if [[ ! -d "$root" ]]; then
+    printf 'error: local plugin folder %s not found\n' "$root" >&2
+    return 1
+  fi
+  printf '%s\n' "$root"
+}
+
+# A local source's identity is a sha256 of its sorted file list (each
+# file's bytes under its path, .git and node_modules pruned); stripping the
+# root prefix keeps the digest about content, not about where the checkout
+# lives, and it reads the filesystem directly so plan can hash without
+# docker, git or a pack run.
+hash_local_plugin() {
+  local path="$1" subdir="${2:-}" root
+  root=$(local_plugin_path "$path" "$subdir") || return 1
+  (
+    cd "$root" && find . \( -name .git -o -name node_modules \) -prune -o -type f -print \
+      | LC_ALL=C sort \
+      | xargs -r sha256sum \
+      | sha256sum | cut -c1-64
+  ) || return 1
 }
 
 # Tells a git ref apart: a 40-hex value is a commit SHA that only a fetch

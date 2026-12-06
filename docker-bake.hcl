@@ -69,3 +69,11 @@ target "frontend" {
     "com.${docs_org(DOCS_REPOSITORY)}.frontend-plugins" = "${FRONTEND_PLUGINS}"
   }, UNRELEASED != "" ? { "unreleased" = "true" } : {})
 }
+
+# ./builder test needs the same context and plugins as the production
+# backend, but a dev target with a fixed tag no production name collides with.
+target "backend-test" {
+  inherits = ["backend"]
+  target   = "backend-development"
+  tags     = ["docs-backend-development:latest"]
+}

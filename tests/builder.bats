@@ -93,10 +93,10 @@ setup() {
   [ "$output" == 'workspacecommons' ]
 }
 
-@test "usage without arguments lists the two subcommands and never lock" {
+@test "usage without arguments lists the three subcommands and never lock" {
   run ./builder
   [ "$status" -eq 1 ]
-  [[ "$output" == *'plan | build'* ]]
+  [[ "$output" == *'plan | build | test'* ]]
   [[ "$output" != *lock* ]]
 }
 
@@ -105,8 +105,16 @@ setup() {
   for sub in bogus lock 'lock --check'; do
     run ./builder "$sub"
     [ "$status" -eq 1 ]
-    [[ "$output" == *'plan | build'* ]]
+    [[ "$output" == *'plan | build | test'* ]]
   done
+}
+
+@test "test is a no-op without TEST_COMMAND" {
+  run env -u TEST_COMMAND ./builder test
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'TEST_COMMAND'* ]]
+  run env TEST_COMMAND='' ./builder test
+  [ "$status" -eq 0 ]
 }
 
 @test "resolve_source_url: GITHUB_REPOSITORY outranks SOURCE_URL, SOURCE_URL is used alone, both unset yields empty" {

@@ -12,7 +12,7 @@ source lib/pure.sh
 # shellcheck source=lib/sources.sh
 source lib/sources.sh
 
-usage() { printf 'Usage: ./builder {plan | build}\n' >&2; }
+usage() { printf 'Usage: ./builder {plan | build | test}\n' >&2; }
 
 # Resolve the Docs commit, compute the tag and export every variable
 # docker-bake.hcl consumes, once for plan and build so the two commands
@@ -67,11 +67,27 @@ build() {
   printf 'built %s and %s\n' "$backend_image" "$frontend_image"
 }
 
+# Bake the backend-development target and run TEST_COMMAND inside it, so test
+# code never reaches the production images `build` tagged.
+test() {
+  if [[ -z "${TEST_COMMAND:-}" ]]; then
+    printf 'TEST_COMMAND unset; skipping test\n'
+    return 0
+  fi
+  prepare_bake || return 1
+  SOURCE_URL=$(resolve_source_url)
+  export SOURCE_URL
+  docker buildx bake --load -f docker-bake.hcl backend-test
+  # TEST_COMMAND is an arbitrary shell command, not the image entrypoint.
+  docker run --rm --entrypoint sh docs-backend-development:latest -c "$TEST_COMMAND"
+}
+
 # Dispatch only when executed, so the bats suite can source the helpers.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   case "${1:-}" in
     plan) plan ;;
     build) build ;;
+    test) test ;;
     *) usage && exit 1 ;;
   esac
 fi

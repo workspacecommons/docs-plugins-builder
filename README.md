@@ -17,8 +17,8 @@ container registry. The repository is meant to be forked: a fork edits
 - `docker-bake.hcl` declares the builds: `backend` (root `Dockerfile`, target
   `backend-production`) and `frontend` (`src/frontend/Dockerfile`, target
   `frontend-production`), both from the remote context `<repo>#<sha>` (Docs is
-  never cloned). It computes nothing; every value arrives as an exported
-  variable.
+  never cloned), plus a `backend-test` development target. It computes nothing;
+  every value arrives as an exported variable.
 
 ## `builder.yaml`
 
@@ -53,7 +53,7 @@ registry:                     # e.g. ghcr.io/<lowercase-owner>; REGISTRY env win
 
 ## Commands
 
-`./builder {plan | build}` (no arguments prints this
+`./builder {plan | build | test}` (no arguments prints this
 usage). Every subcommand that acts needs a Docker installation;
 `plan`/`build`/`smoke` also need network access to `docs.repository`.
 
@@ -67,6 +67,10 @@ usage). Every subcommand that acts needs a Docker installation;
   `org.opencontainers.image.source` label needs `GITHUB_REPOSITORY`
   (owner/repo, as GitHub CI sets it) or `SOURCE_URL`; `build` refuses to
   start when neither is set.
+- **`test`** — optional. With `TEST_COMMAND` set, bakes the `backend-test`
+  target (`backend-development`, same plugins) and runs the command inside
+  that image. Unset or empty, it prints a message and exits 0 — test code
+  never reaches the production images.
 
 ## Image names and tags
 

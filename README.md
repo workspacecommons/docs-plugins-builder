@@ -212,14 +212,25 @@ local source.
    `REGISTRY=ghcr.io/<you> ./builder push` after a one-time `docker login ghcr.io`
    (a token with the `write:packages` scope), or with `REGISTRY_USERNAME` and
    `REGISTRY_PASSWORD` in the environment to log in on the fly.
+4. Or let CI do it: push to your fork and run the `build.yml` workflow — via
+   `workflow_dispatch` on the Actions tab, a tag push, the weekly schedule, or
+   `workflow_call` from another workflow. The workflow derives
+   `REGISTRY=ghcr.io/<lowercase owner>`, logs in with the job's `GITHUB_TOKEN`
+   and chains `test` (a no-op until a fork sets `TEST_COMMAND`) → `build` →
+   `smoke` → `push`. Every push and pull request also runs `ci.yml`:
+   shellcheck on `builder` and the bats suite, both from pinned Docker images.
+5. GHCR: the first push creates the `docs-backend` and `docs-frontend`
+   packages under `ghcr.io/<owner>`. Make each one public once by hand
+   (package settings → change visibility); the `source` label links the
+   package page back to your fork's repository.
 
 ## Upgrading Docs or a plugin
 
 - **Edit `builder.yaml` directly.** Set `docs.version` to a new semver (the
   next run resolves the tag `v<version>`) or commit SHA, and/or change a
   published pin, a git entry's `ref`, or the files of a local folder — then
-  run `build`/`smoke`/`push`. A new version, SHA, pin or folder content yields
-  a new tag, never an overwrite.
+  run the workflow or `build`/`smoke`/`push` locally. A new version, SHA,
+  pin or folder content yields a new tag, never an overwrite.
 - **Unpublished plugin.** Any specifier containing a URL is a valid pin: e.g.
   `plugins.backend: ["https://github.com/<owner>/<repo>/archive/<ref>.tar.gz"]`
   or a pip/npm tarball URL, `plugins.frontend:

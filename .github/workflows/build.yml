@@ -1,0 +1,43 @@
+name: Build, smoke-test and publish
+
+# Quoted so strict YAML parsers do not read `on` as a boolean; GitHub
+# treats both forms identically.
+"on":
+  workflow_call:
+  workflow_dispatch:
+  push:
+    tags:
+      - "*"
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY_USERNAME: ${{ github.actor }}
+      REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # GHCR namespaces must be lowercase and GITHUB_TOKEN can only reach
+      # this fork's own namespace, so the registry host is derived, not set.
+      - name: Derive the registry from the repository owner
+        run: echo "REGISTRY=ghcr.io/${GITHUB_REPOSITORY_OWNER@L}" >> "$GITHUB_ENV"
+
+      # A no-op until a fork sets TEST_COMMAND; then it bakes backend-test
+      # and runs the command inside that development image.
+      - name: Run the plugin test command
+        run: ./builder test
+      - name: Build both images
+        run: ./builder build
+      - name: Smoke-test the built images
+        run: ./builder smoke
+      - name: Push the images
+        run: ./builder push

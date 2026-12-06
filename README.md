@@ -19,6 +19,18 @@ container registry. The repository is meant to be forked: a fork edits
   `frontend-production`), both from the remote context `<repo>#<sha>` (Docs is
   never cloned), plus a `backend-test` development target. It computes nothing;
   every value arrives as an exported variable.
+- `smoke` brings the two built production images up with a `checks` service
+  that asserts the plugin apps are actually served, then tears the stack down.
+
+## The plugin system is experimental
+
+Docs' plugin system is experimental. A plugin is third-party code bundled into
+the image at build time — pip packages installed into the backend image, npm
+packages built into the frontend image — and it runs with the same privileges
+as Docs itself. Plugins declare the Docs versions they support in their own
+metadata, but that declaration is not checked here: an incompatible Docs/plugin
+combination is caught by `smoke` at runtime, not earlier. See the draft notice
+in [Docs' `documentation/third-party-apps.md`](https://github.com/workspacecommons/docs/blob/main/documentation/third-party-apps.md).
 
 ## `builder.yaml`
 
@@ -47,13 +59,14 @@ registry:                     # e.g. ghcr.io/<lowercase-owner>; REGISTRY env win
   `docs-plugin-lti==0.1.0` (pip) or `"@workspacecommons/docs-plugin-lti@0.1.0"`
   (npm), or a URL. It must pin exact content (`==x.y.z`, `@x.y.z`, or a URL);
   an unpinned one is refused, naming the first offender.
+- `apps` lists the Django app names `smoke` must find served.
 - `registry` can stay empty; the `REGISTRY` environment variable wins whenever
   both are set, and `BUILDER_YAML` points `builder` at an alternate config
   file.
 
 ## Commands
 
-`./builder {plan | build | test}` (no arguments prints this
+`./builder {plan | build | test | smoke}` (no arguments prints this
 usage). Every subcommand that acts needs a Docker installation;
 `plan`/`build`/`smoke` also need network access to `docs.repository`.
 
@@ -71,6 +84,19 @@ usage). Every subcommand that acts needs a Docker installation;
   target (`backend-development`, same plugins) and runs the command inside
   that image. Unset or empty, it prints a message and exits 0 — test code
   never reaches the production images.
+- **`smoke`** — black-box check of the production images `build` produced,
+  by default on host ports 8072 (backend) and 3001 (frontend). It brings the
+  compose stack (`docker/smoke-compose.yml`) up — backend on Postgres, nginx
+  frontend — and the stack's `checks` service asserts that `apps` appears in
+  `/api/v1.0/config/`'s `FEATURES` list and that the frontend serves
+  `/apps/<app>/` for each. `checks` boots the baked `docs-backend` image
+  itself, so it can also apply its migrations against the stack's fresh,
+  throwaway Postgres and then assert `migrate --check` and
+  `makemigrations --check --dry-run`: a Docs commit or plugin whose models
+  have drifted from its bundled migrations fails the smoke run instead of
+  the next deploy. The stack is always torn down, success or failure.
+  Plugin runtime settings can be passed via `docker/plugins.env` (gitignored;
+  `SMOKE_PLUGINS_ENV_FILE` overrides the path).
 
 ## Image names and tags
 
@@ -120,6 +146,8 @@ These are open questions in the project's spec; nothing here resolves them.
 - The label keys `org.opencontainers.image.revision`,
   `com.<org>.backend-plugins`, `com.<org>.frontend-plugins` and `unreleased`
   were carried over from Docs' earlier tooling and are not confirmed final.
+- `docker/plugins.env` is an operator-provided fixture: `builder` treats it
+  as out of scope beyond passing it to the smoke stack.
 
 ## License
 

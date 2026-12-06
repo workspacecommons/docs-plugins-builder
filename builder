@@ -12,7 +12,7 @@ source lib/pure.sh
 # shellcheck source=lib/sources.sh
 source lib/sources.sh
 
-usage() { printf 'Usage: ./builder {plan | build | test}\n' >&2; }
+usage() { printf 'Usage: ./builder {plan | build | test | smoke}\n' >&2; }
 
 # Resolve the Docs commit, compute the tag and export every variable
 # docker-bake.hcl consumes, once for plan and build so the two commands
@@ -82,12 +82,31 @@ test() {
   docker run --rm --entrypoint sh docs-backend-development:latest -c "$TEST_COMMAND"
 }
 
+# Postgres is the only datastore Docs needs at runtime (DB_HOST=postgresql,
+# the fork's own dev compose name); the frontend nginx refuses to start
+# without FRAME_ANCESTORS_URL. The backend runs the Base config: Production
+# force-redirects plain http (breaking nginx's auth subrequest) and
+# Development imports packages the production image does not install.
+# The compose file's `checks` service owns the assertions; smoke just runs
+# the stack and propagates the checks service's exit code.
+smoke() {
+  local tag
+  load_env
+  DOCS_SHA=$(resolve_docs_sha "$DOCS_REPOSITORY" "$DOCS_VERSION") || return 1
+  tag=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS")
+  export DOCS_BACKEND_IMAGE="${REGISTRY:+$REGISTRY/}docs-backend:${tag}" DOCS_FRONTEND_IMAGE="${REGISTRY:+$REGISTRY/}docs-frontend:${tag}" THIRD_PARTY_APPS="${PLUGIN_APPS// /,}"
+  export SMOKE_BACKEND_PORT="${SMOKE_BACKEND_PORT:-8072}" SMOKE_FRONTEND_PORT="${SMOKE_FRONTEND_PORT:-3001}"
+  trap 'docker compose -f docker/smoke-compose.yml down -v >/dev/null 2>&1 || true' EXIT
+  docker compose -f docker/smoke-compose.yml up --exit-code-from checks
+}
+
 # Dispatch only when executed, so the bats suite can source the helpers.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   case "${1:-}" in
     plan) plan ;;
     build) build ;;
     test) test ;;
+    smoke) smoke ;;
     *) usage && exit 1 ;;
   esac
 fi

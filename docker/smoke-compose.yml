@@ -1,0 +1,99 @@
+name: docs-smoke
+# Brings up the images `./builder build` tagged: postgres is the only
+# datastore Docs needs at runtime and the nginx frontend refuses to start
+# without FRAME_ANCESTORS_URL (answered 204 by the backend). The backend
+# runs the Base configuration, the only one whose settings boot over plain
+# http: Production force-redirects to https, Development imports packages
+# the production image does not install. A plugin may refuse to boot until
+# its own settings (e.g. LTI_GHOST_SUB_SECRET) reach the container: they
+# are read from an optional, gitignored plugins.env next to this file, the
+# same operator-editable env-file convention Docs' own compose stacks use.
+services:
+  postgresql:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: impress
+      POSTGRES_USER: dinum
+      POSTGRES_PASSWORD: pass
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dinum -d impress"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  docs-backend:
+    image: ${DOCS_BACKEND_IMAGE:?set by ./builder smoke}
+    depends_on:
+      postgresql:
+        condition: service_healthy
+    environment:
+      DJANGO_CONFIGURATION: Base
+      DJANGO_SETTINGS_MODULE: impress.settings
+      DJANGO_SECRET_KEY: ThisIsAnExampleKeyForDevPurposeOnly
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,docs-backend,docs-frontend
+      THIRD_PARTY_APPS: ${THIRD_PARTY_APPS:?set by ./builder smoke}
+      DB_HOST: postgresql
+      DB_NAME: impress
+      DB_USER: dinum
+      DB_PASSWORD: pass
+    env_file:
+      # Optional: plugin settings (docs.third_party_apps conf reads them from
+      # the environment). SMOKE_PLUGINS_ENV_FILE overrides the path.
+      - path: ${SMOKE_PLUGINS_ENV_FILE:-./plugins.env}
+        required: false
+    ports:
+      - "${SMOKE_BACKEND_PORT:-8072}:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/api/v1.0/config/ >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  docs-frontend:
+    image: ${DOCS_FRONTEND_IMAGE:?set by ./builder smoke}
+    depends_on:
+      docs-backend:
+        condition: service_healthy
+    environment:
+      FRAME_ANCESTORS_URL: http://docs-backend:8000/api/v1.0/embedded/frame-ancestors/
+    ports:
+      - "${SMOKE_FRONTEND_PORT:-3001}:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/ >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  # One-shot verifier, assertions in smoke-checks.sh mounted read-only. It
+  # boots the baked backend image itself, not a curl image: migrate and
+  # makemigrations are Django management commands only Docs' own image and
+  # settings can run, so the settings environment mirrors docs-backend and
+  # the checked state is exactly the state the stack serves.
+  checks:
+    image: ${DOCS_BACKEND_IMAGE:?set by ./builder smoke}
+    depends_on:
+      postgresql:
+        condition: service_healthy
+      docs-backend:
+        condition: service_healthy
+      docs-frontend:
+        condition: service_healthy
+    environment:
+      DJANGO_CONFIGURATION: Base
+      DJANGO_SETTINGS_MODULE: impress.settings
+      DJANGO_SECRET_KEY: ThisIsAnExampleKeyForDevPurposeOnly
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,docs-backend
+      THIRD_PARTY_APPS: ${THIRD_PARTY_APPS:?set by ./builder smoke}
+      PLUGIN_APPS: ${PLUGIN_APPS:?set by ./builder smoke}
+      DB_HOST: postgresql
+      DB_NAME: impress
+      DB_USER: dinum
+      DB_PASSWORD: pass
+    env_file:
+      # Plugin settings, read like docs-backend reads them: the management
+      # commands boot the same Base configuration and need them too.
+      - path: ${SMOKE_PLUGINS_ENV_FILE:-./plugins.env}
+        required: false
+    volumes:
+      - ./smoke-checks.sh:/docker/smoke-checks.sh:ro
+    command: ["/docker/smoke-checks.sh"]

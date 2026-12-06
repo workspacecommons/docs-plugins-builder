@@ -2,3 +2,6 @@
 .factory/
 briefs/
 factory.config.json
+
+# Optional plugin settings for ./builder smoke, may hold secrets
+docker/plugins.env

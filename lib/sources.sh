@@ -80,7 +80,7 @@ load_env() {
   LOCAL_PLUGINS=$({ local_plugin_paths '.plugins.backend'; local_plugin_paths '.plugins.frontend'; } | tr '\n' ' ') || return 1
   PLUGIN_APPS=$(yaml '.apps // [] | join(" ")')
   # REGISTRY exported in the calling environment (CI) outranks the file.
-  if [[ ! -v REGISTRY ]]; then
+  if [[ -z "${REGISTRY+x}" ]]; then
     REGISTRY=$(yaml '.registry // ""')
   fi
   [[ -n "$NAME" ]] || { printf 'error: %s is missing "name"\n' "$CONFIG_FILE" >&2; return 1; }
@@ -133,9 +133,15 @@ resolve_docs_sha() {
 # Only build calls this; a preview must not run npm pack or pip wheel,
 # which is why plan keeps the resolved references instead.
 pack_plugin_list() {
-  local list="$1" kind="$2" entry entry_kind url ref subdir path sha src tmp
-  local args=""
+  local list="$1" kind="$2" resolved="${3:-}" entries entry entry_kind url ref subdir path sha src tmp tok
+  local args="" idx=0
+  local -a resolved_arr=()
+  if [[ -n "$resolved" ]]; then
+    read -r -a resolved_arr <<< "$resolved"
+  fi
+  entries=$(yaml -o=json -I 0 "$list // [] | .[]") || return 1
   while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
     subdir=""
     entry_kind=$(classify_plugin_entry "$entry") || return 1
     case "$entry_kind" in
@@ -146,7 +152,21 @@ pack_plugin_list() {
         url=$(sed -n 's/.*"git":"\([^"]*\)".*/\1/p' <<< "$entry")
         ref=$(sed -n 's/.*"ref":"\([^"]*\)".*/\1/p' <<< "$entry")
         subdir=$(sed -n 's/.*"subdirectory":"\([^"]*\)".*/\1/p' <<< "$entry")
-        sha=$(resolve_git_ref "$url" "$ref") || return 1
+        if [[ -n "$resolved" ]]; then
+          tok="${resolved_arr[$idx]:-}"
+          if [[ "$tok" != "$url@"* ]]; then
+            printf 'error: resolved plugin token mismatch for %s (got "%s")\n' "$url" "$tok" >&2
+            return 1
+          fi
+          tok="${tok%%#*}"
+          sha="${tok##*@}"
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            printf 'error: invalid resolved commit SHA "%s" for %s\n' "$sha" "$url" >&2
+            return 1
+          fi
+        else
+          sha=$(resolve_git_ref "$url" "$ref") || return 1
+        fi
         tmp=$(materialize_git_source "$url" "$sha" "$subdir") || return 1
         src="$tmp${subdir:+/$subdir}"
         args="$args $(pack_plugin_source "$src" "$kind")" || { rm -rf "$tmp"; return 1; }
@@ -158,14 +178,15 @@ pack_plugin_list() {
         src=$(local_plugin_path "$path" "$subdir") || return 1
         # npm pack and pip wheel write build metadata into their source, so
         # a local plugin packs from a throwaway copy, never in place.
-        tmp=$(mktemp -d)
+        tmp=$(mktemp -d) || return 1
         tar -C "$src" --exclude=.git --exclude=node_modules -cf - . \
           | tar -C "$tmp" -xf - || { rm -rf "$tmp"; return 1; }
         args="$args $(pack_plugin_source "$tmp" "$kind")" || { rm -rf "$tmp"; return 1; }
         rm -rf "$tmp"
         ;;
     esac
-  done < <(yaml -o=json -I 0 "$list // [] | .[]")
+    idx=$((idx + 1))
+  done <<< "$entries"
   printf '%s\n' "${args# }"
 }
 
@@ -199,51 +220,69 @@ materialize_git_source() {
 # tools write stays deletable by the host; the source mount must be
 # writable, which is why pack_plugin_list packs a local entry from a copy.
 pack_plugin_source() {
-  local src="$1" kind="$2" json name filename before after artifact
+  local src="$1" kind="$2" json name filename out_tmp artifact
+  local -a wheels
+  out_tmp=$(mktemp -d) || return 1
   if [[ "$kind" == frontend ]]; then
-    json=$(docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    json=$(docker run --rm --cap-drop=ALL --security-opt=no-new-privileges \
+      --user "$(id -u):$(id -g)" -e HOME=/tmp \
       -v "$src:/work/src" \
-      -v "$PLUGINS_DIR:/work/plugins" \
-      "$NODE_IMAGE" sh -c "cd /work/src && npm pack --pack-destination /work/plugins --json") || return 1
+      -v "$out_tmp:/work/out" \
+      "$NODE_IMAGE" sh -c "cd /work/src && npm pack --pack-destination /work/out --json") || { rm -rf "$out_tmp"; return 1; }
     name=$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$json")
     filename=$(sed -n 's/.*"filename"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<< "$json")
-    [[ -n "$name" && -n "$filename" ]] || {
-      printf 'error: npm pack wrote no package name or tarball filename for %s\n' "$src" >&2
+    if [[ -z "$name" || -z "$filename" || "$filename" == */* || ! -f "$out_tmp/$filename" || -L "$out_tmp/$filename" ]]; then
+      rm -rf "$out_tmp"
+      printf 'error: npm pack wrote no valid package name or tarball filename for %s\n' "$src" >&2
       return 1
-    }
+    fi
+    if [[ -e "$PLUGINS_DIR/$filename" ]]; then
+      rm -rf "$out_tmp"
+      printf 'error: duplicate packed frontend artifact %s\n' "$filename" >&2
+      return 1
+    fi
+    mv "$out_tmp/$filename" "$PLUGINS_DIR/$filename" || { rm -rf "$out_tmp"; return 1; }
+    rm -rf "$out_tmp"
     printf '%s@/plugins/%s\n' "$name" "$filename"
   else
-    before=$(find "$PLUGINS_DIR" -maxdepth 1 -name '*.whl' -printf '%f\n' | LC_ALL=C sort)
-    # pip's status lines go to stdout and would leak into the bake
-    # argument string, so this pack stays silent and the wheel is named
-    # from the file-list diff instead.
-    docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    # Pack into an isolated directory so the single wheel can be detected
+    # portably on Linux and macOS without GNU find -printf.
+    docker run --rm --cap-drop=ALL --security-opt=no-new-privileges \
+      --user "$(id -u):$(id -g)" -e HOME=/tmp \
       -v "$src:/work/src" \
-      -v "$PLUGINS_DIR:/work/plugins" \
-      "$PYTHON_IMAGE" sh -c "cd /work/src && python -m pip wheel --no-deps -w /work/plugins ." > /dev/null || return 1
-    after=$(find "$PLUGINS_DIR" -maxdepth 1 -name '*.whl' -printf '%f\n' | LC_ALL=C sort)
-    artifact=$(comm -13 <(printf '%s\n' "$before") <(printf '%s\n' "$after"))
-    [[ -n "$artifact" && "$(wc -l <<< "$artifact")" -eq 1 ]] || {
-      printf 'error: pip wheel wrote no single wheel for %s\n' "$src" >&2
+      -v "$out_tmp:/work/out" \
+      "$PYTHON_IMAGE" sh -c "cd /work/src && python -m pip wheel --no-deps -w /work/out ." > /dev/null || { rm -rf "$out_tmp"; return 1; }
+    shopt -s nullglob
+    wheels=("$out_tmp"/*.whl)
+    shopt -u nullglob
+    if [[ "${#wheels[@]}" -ne 1 || ! -f "${wheels[0]}" || -L "${wheels[0]}" ]]; then
+      rm -rf "$out_tmp"
+      printf 'error: pip wheel wrote no single regular wheel for %s\n' "$src" >&2
       return 1
-    }
+    fi
+    artifact=$(basename "${wheels[0]}")
+    if [[ -e "$PLUGINS_DIR/$artifact" ]]; then
+      rm -rf "$out_tmp"
+      printf 'error: duplicate packed backend wheel %s\n' "$artifact" >&2
+      return 1
+    fi
+    mv "${wheels[0]}" "$PLUGINS_DIR/$artifact" || { rm -rf "$out_tmp"; return 1; }
+    rm -rf "$out_tmp"
     printf '/plugins/%s\n' "$artifact"
   fi
 }
 
 # The build-only entry point: wipes .builder/plugins/ so no stale artifact
 # leaks into the bake context, packs every git/local source of both lists
-# into it, and re-exports the plugin lists as the bake arguments
-# (/plugins/<file>, <name>@/plugins/<file>.tgz) the Docs Dockerfiles
-# install. The image tag and the OCI labels keep the resolved references
-# prepare_bake exported — hash and <url>@<sha>#<subdirectory> identify the
-# content, the file paths only locate it inside this build.
+# into it, and exports BACKEND_PLUGIN_ARGS / FRONTEND_PLUGIN_ARGS for the
+# Docs Dockerfiles while preserving BACKEND_PLUGINS / FRONTEND_PLUGINS so
+# OCI labels keep the resolved commit SHAs and content digests.
 pack_plugins() {
   rm -rf "$PLUGINS_DIR"
   mkdir -p "$PLUGINS_DIR"
-  BACKEND_PLUGINS=$(pack_plugin_list '.plugins.backend' backend) || return 1
-  FRONTEND_PLUGINS=$(pack_plugin_list '.plugins.frontend' frontend) || return 1
-  export BACKEND_PLUGINS FRONTEND_PLUGINS
+  BACKEND_PLUGIN_ARGS=$(pack_plugin_list '.plugins.backend' backend "${BACKEND_PLUGINS:-}") || return 1
+  FRONTEND_PLUGIN_ARGS=$(pack_plugin_list '.plugins.frontend' frontend "${FRONTEND_PLUGINS:-}") || return 1
+  export BACKEND_PLUGIN_ARGS FRONTEND_PLUGIN_ARGS
 }
 
 # org.opencontainers.image.source: GITHUB_REPOSITORY (owner/repo in CI)

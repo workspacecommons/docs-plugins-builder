@@ -35,7 +35,10 @@ prepare_bake() {
   UNRELEASED=""
   kind=$(classify_docs_version "$DOCS_VERSION") || return 1
   [[ "$kind" == sha ]] && UNRELEASED="$DOCS_SHA"
+  BACKEND_PLUGIN_ARGS="$BACKEND_PLUGINS"
+  FRONTEND_PLUGIN_ARGS="$FRONTEND_PLUGINS"
   export DOCS_REPOSITORY DOCS_SHA BACKEND_PLUGINS FRONTEND_PLUGINS \
+    BACKEND_PLUGIN_ARGS FRONTEND_PLUGIN_ARGS \
     REGISTRY TAG VERSION SOURCE_URL UNRELEASED NAME LOCAL_PLUGINS
 }
 
@@ -87,7 +90,7 @@ build() {
   fi
   pack_plugins || return 1
   bake_auth_args
-  docker buildx bake --load -f docker-bake.hcl "${BAKE_AUTH[@]}" default
+  docker buildx bake --load -f docker-bake.hcl ${BAKE_AUTH[@]+"${BAKE_AUTH[@]}"} default
   backend_image=$(image_ref backend "$TAG")
   frontend_image=$(image_ref frontend "$TAG")
   printf 'built %s and %s\n' "$backend_image" "$frontend_image"
@@ -103,8 +106,9 @@ test() {
   prepare_bake || return 1
   SOURCE_URL=$(resolve_source_url)
   export SOURCE_URL
+  pack_plugins || return 1
   bake_auth_args
-  docker buildx bake --load -f docker-bake.hcl "${BAKE_AUTH[@]}" backend-test
+  docker buildx bake --load -f docker-bake.hcl ${BAKE_AUTH[@]+"${BAKE_AUTH[@]}"} backend-test
   # TEST_COMMAND is an arbitrary shell command, not the image entrypoint.
   docker run --rm --entrypoint sh docs-backend-development:latest -c "$TEST_COMMAND"
 }

@@ -4,6 +4,8 @@ variable "DOCS_REPOSITORY" {}
 variable "DOCS_SHA" {}
 variable "BACKEND_PLUGINS" {}
 variable "FRONTEND_PLUGINS" {}
+variable "BACKEND_PLUGIN_ARGS" {}
+variable "FRONTEND_PLUGIN_ARGS" {}
 variable "REGISTRY" {}
 variable "TAG" {}
 variable "VERSION" {}
@@ -46,7 +48,7 @@ target "backend" {
     plugins = ".builder/plugins/"
   }
   args = {
-    DOCS_BACKEND_PLUGINS = "${BACKEND_PLUGINS}"
+    DOCS_BACKEND_PLUGINS = "${BACKEND_PLUGIN_ARGS}"
   }
   tags = ["${REGISTRY}${REGISTRY != "" ? "/" : ""}docs-${NAME}-backend:${TAG}"]
   labels = merge({
@@ -68,7 +70,7 @@ target "frontend" {
     plugins = ".builder/plugins/"
   }
   args = {
-    DOCS_FRONTEND_PLUGINS = "${FRONTEND_PLUGINS}"
+    DOCS_FRONTEND_PLUGINS = "${FRONTEND_PLUGIN_ARGS}"
   }
   tags = ["${REGISTRY}${REGISTRY != "" ? "/" : ""}docs-${NAME}-frontend:${TAG}"]
   labels = merge({
@@ -87,9 +89,4 @@ target "backend-test" {
   inherits = ["backend"]
   target   = "backend-development"
   tags     = ["docs-backend-development:latest"]
-  # `test` never packs plugins, so drop the inherited plugins context rather
-  # than let buildx demand a folder no build run created.
-  contexts = {
-    plugins = ""
-  }
 }

@@ -317,3 +317,19 @@ setup() {
   [[ "$output" == *'REGISTRY_USERNAME and REGISTRY_PASSWORD'* ]]
   [[ "$output" == *'write:packages'* ]]
 }
+
+@test "docker-bake.hcl separates packed build args from OCI provenance labels and keeps plugins context on backend-test" {
+  grep -Fq "DOCS_BACKEND_PLUGINS = \"\${BACKEND_PLUGIN_ARGS}\"" docker-bake.hcl
+  grep -Fq "DOCS_FRONTEND_PLUGINS = \"\${FRONTEND_PLUGIN_ARGS}\"" docker-bake.hcl
+  grep -Fq "\"com.\${docs_org(DOCS_REPOSITORY)}.backend-plugins\"  = \"\${BACKEND_PLUGINS}\"" docker-bake.hcl
+  grep -Fq "\"com.\${docs_org(DOCS_REPOSITORY)}.frontend-plugins\" = \"\${FRONTEND_PLUGINS}\"" docker-bake.hcl
+  run grep -Fq 'plugins = ""' docker-bake.hcl
+  [ "$status" -eq 1 ]
+}
+
+@test "smoke-compose.yml allows empty THIRD_PARTY_APPS and PLUGIN_APPS when set by ./builder smoke" {
+  run grep -Fq 'THIRD_PARTY_APPS:?' docker/smoke-compose.yml
+  [ "$status" -eq 1 ]
+  run grep -Fq 'PLUGIN_APPS:?' docker/smoke-compose.yml
+  [ "$status" -eq 1 ]
+}

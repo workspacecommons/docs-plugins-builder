@@ -23,7 +23,7 @@ validate_plugin_pins() {
   local list="$1" token
   local -a tokens
   read -r -a tokens <<< "$list"
-  for token in "${tokens[@]}"; do
+  for token in ${tokens[@]+"${tokens[@]}"}; do
     if [[ "$token" == *"://"* ]] \
       || [[ "$token" =~ ^[^@[:space:]=/]+==[[:digit:]][^=[:space:]]*$ ]] \
       || [[ "$token" =~ ^@[^@[:space:]/]+/[^@[:space:]/]+@[[:digit:]][^@[:space:]]*$ ]] \
@@ -64,6 +64,62 @@ classify_plugin_entry() {
   return 1
 }
 
+# Portable SHA-256 helpers (Linux sha256sum, macOS shasum) so pure helpers
+# behave identically on developer laptops and Linux CI runners.
+sha256_hex() {
+  if command -v sha256sum > /dev/null 2>&1; then
+    sha256sum | cut -c1-64
+  else
+    shasum -a 256 | cut -c1-64
+  fi
+}
+
+sha256_file() {
+  sha256_hex < "$1"
+}
+
+# Accept only remote git URLs (https://, ssh://, scp-like git@host:path) and
+# refuse leading dashes or local/ext protocols before any git invocation.
+validate_git_url() {
+  local url="$1"
+  if [[ -z "$url" || "$url" == -* ]] \
+    || ! [[ "$url" =~ ^(https://[^[:space:]]+|ssh://[^[:space:]]+|git@[^/:[:space:]]+:[^[:space:]]+)$ ]]; then
+    printf 'error: unsupported or unsafe git URL "%s" (expected https://, ssh://, or git@host:path)\n' "$url" >&2
+    return 1
+  fi
+}
+
+# Refuse flag-like refs, globs, revision expressions, and control/whitespace
+# characters before passing a ref to git ls-remote or git fetch.
+validate_git_ref() {
+  local ref="$1"
+  if [[ -z "$ref" || "$ref" == -* || "$ref" == *..* || "$ref" == *'@{'* ]] \
+    || [[ "$ref" == *[*?\[\]\\~^:]* ]] \
+    || [[ "$ref" =~ [[:space:][:cntrl:]] ]]; then
+    printf 'error: unsafe git ref "%s"\n' "$ref" >&2
+    return 1
+  fi
+}
+
+# Confirm that a relative subdirectory exists under root and resolves (after
+# following symlinks) within root itself.
+confine_subdir() {
+  local root="$1" subdir="$2" root_real target_real
+  if [[ "$subdir" == /* || "$subdir" == ".." || "$subdir" == ../* || "$subdir" == */.. || "$subdir" == */../* ]] \
+    || [[ "$subdir" =~ [[:space:][:cntrl:]] ]]; then
+    printf 'error: subdirectory "%s" must be a relative path without whitespace inside the source root\n' "$subdir" >&2
+    return 1
+  fi
+  [[ -d "$root" ]] || { printf 'error: source folder %s not found\n' "$root" >&2; return 1; }
+  [[ -d "$root/$subdir" ]] || { printf 'error: subdirectory %s not found in %s\n' "$subdir" "$root" >&2; return 1; }
+  root_real=$(cd -P "$root" && pwd -P) || return 1
+  target_real=$(cd -P "$root/$subdir" && pwd -P) || return 1
+  if [[ "$target_real" != "$root_real" && "$target_real" != "$root_real"/* ]]; then
+    printf 'error: subdirectory "%s" escapes source root %s\n' "$subdir" "$root" >&2
+    return 1
+  fi
+}
+
 # tag = <version>-<NAME>-<hash> ('+' becomes '_', a SHA becomes
 # '<first 7 hex>'); <hash> is the first 8 hex of sha256(DOCS_SHA + both
 # plugin lists), so a moved tag or an edited pin yields a new tag instead of
@@ -72,7 +128,7 @@ compute_tag() {
   local docs_version="$1" docs_sha="$2" name="$3" backend="$4" frontend="$5"
   local kind hash
   kind=$(classify_docs_version "$docs_version") || return
-  hash=$(printf '%s%s%s' "$docs_sha" "$backend" "$frontend" | sha256sum | cut -c1-8)
+  hash=$(printf '%s%s%s' "$docs_sha" "$backend" "$frontend" | sha256_hex | cut -c1-8) || return 1
   if [[ "$kind" == semver ]]; then
     printf '%s-%s-%s\n' "${docs_version//+/_}" "$name" "$hash"
   else
@@ -91,10 +147,13 @@ local_plugin_path() {
   base=$(dirname "$CONFIG_FILE")
   [[ "$base" == /* ]] || base="$PWD/$base"
   if [[ "$path" == /* ]]; then root="$path"; else root="$base/$path"; fi
-  [[ -n "$subdir" ]] && root="$root/$subdir"
   if [[ ! -d "$root" ]]; then
     printf 'error: local plugin folder %s not found\n' "$root" >&2
     return 1
+  fi
+  if [[ -n "$subdir" ]]; then
+    confine_subdir "$root" "$subdir" || return 1
+    root="$root/$subdir"
   fi
   printf '%s\n' "$root"
 }
@@ -105,13 +164,20 @@ local_plugin_path() {
 # lives, and it reads the filesystem directly so plan can hash without
 # docker, git or a pack run.
 hash_local_plugin() {
-  local path="$1" subdir="${2:-}" root
+  local path="$1" subdir="${2:-}" root file esc digest
   root=$(local_plugin_path "$path" "$subdir") || return 1
   (
-    cd "$root" && find . \( -name .git -o -name node_modules \) -prune -o -type f -print \
+    set -o pipefail
+    cd "$root" || exit 1
+    find . \( -name .git -o -name node_modules \) -prune -o -type f -print0 \
+      | while IFS= read -r -d '' file; do
+          digest=$(sha256_file "$file") || exit 1
+          esc=${file//\\/\\\\}
+          esc=${esc//$'\n'/\\n}
+          printf '%s  %s\n' "$esc" "$digest"
+        done \
       | LC_ALL=C sort \
-      | xargs -r sha256sum \
-      | sha256sum | cut -c1-64
+      | sha256_hex
   ) || return 1
 }
 

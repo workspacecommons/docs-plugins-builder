@@ -28,9 +28,9 @@ usage() { printf 'Usage: ./builder {plan | build | test | smoke | push}\n' >&2; 
 # derive tags, image names and label values in exactly one place.
 prepare_bake() {
   local kind
-  load_env
+  load_env || return 1
   DOCS_SHA=$(resolve_docs_sha "$DOCS_REPOSITORY" "$DOCS_VERSION") || return 1
-  TAG=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS")
+  TAG=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS") || return 1
   VERSION="$DOCS_VERSION"
   UNRELEASED=""
   kind=$(classify_docs_version "$DOCS_VERSION") || return 1
@@ -118,9 +118,9 @@ test() {
 # the stack and propagates the checks service's exit code.
 smoke() {
   local tag
-  load_env
+  load_env || return 1
   DOCS_SHA=$(resolve_docs_sha "$DOCS_REPOSITORY" "$DOCS_VERSION") || return 1
-  tag=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS")
+  tag=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS") || return 1
   DOCS_BACKEND_IMAGE=$(image_ref backend "$tag")
   DOCS_FRONTEND_IMAGE=$(image_ref frontend "$tag")
   export DOCS_BACKEND_IMAGE DOCS_FRONTEND_IMAGE THIRD_PARTY_APPS="${PLUGIN_APPS// /,}"

@@ -317,3 +317,88 @@ setup() {
   [[ "$output" == *'REGISTRY_USERNAME and REGISTRY_PASSWORD'* ]]
   [[ "$output" == *'write:packages'* ]]
 }
+
+@test "validate_git_url accepts https, ssh, and scp-style URLs and refuses flags or local/ext schemes" {
+  local ok bad
+  for ok in 'https://github.com/org/repo.git' 'ssh://git@github.com/org/repo.git' 'git@github.com:org/repo.git'; do
+    run validate_git_url "$ok"
+    [ "$status" -eq 0 ]
+  done
+  for bad in '' '--upload-pack=touch /tmp/pwn' 'file:///etc/passwd' 'ext::sh -c id' '/tmp/local-repo'; do
+    run validate_git_url "$bad"
+    [ "$status" -eq 1 ]
+  done
+}
+
+@test "validate_git_ref refuses flags, globs, and traversal syntax" {
+  local ok bad
+  for ok in 'main' 'v4.2.0' 'refs/tags/v4.2.0-rc1+build' 'feature/lti_1'; do
+    run validate_git_ref "$ok"
+    [ "$status" -eq 0 ]
+  done
+  for bad in '' '--upload-pack=id' '*' 'v1.*' 'main..dev' 'HEAD@{0}'; do
+    run validate_git_ref "$bad"
+    [ "$status" -eq 1 ]
+  done
+}
+
+@test "local_plugin_path refuses subdirectory traversal and symlinks escaping the plugin root" {
+  local root="$BATS_TEST_TMPDIR/plugin-root" outside="$BATS_TEST_TMPDIR/outside"
+  mkdir -p "$root/sub" "$outside"
+  ln -s "$outside" "$root/escape"
+  CONFIG_FILE="$BATS_TEST_TMPDIR/builder.yaml"
+
+  run local_plugin_path "$root" '../outside'
+  [ "$status" -eq 1 ]
+  run local_plugin_path "$root" '/etc'
+  [ "$status" -eq 1 ]
+  run local_plugin_path "$root" 'escape'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'escapes source root'* ]]
+  run local_plugin_path "$root" 'sub'
+  [ "$status" -eq 0 ]
+}
+
+@test "hash_local_plugin hashes filenames containing spaces and backslashes unambiguously" {
+  local plugin="$BATS_TEST_TMPDIR/plugin-spaces"
+  mkdir -p "$plugin"
+  echo 'hello' > "$plugin/file with spaces.txt"
+  echo 'world' > "$plugin/sub\\name.txt"
+  CONFIG_FILE="$BATS_TEST_TMPDIR/builder.yaml"
+
+  run hash_local_plugin plugin-spaces
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ ^[0-9a-f]{64}$ ]]
+}
+
+@test "resolve_git_ref ignores suffix-spoofed refs and refuses ambiguous branch/tag collisions" {
+  local fake_bin="$BATS_TEST_TMPDIR/fake-bin"
+  mkdir -p "$fake_bin"
+  cat > "$fake_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${MOCK_MODE:-}" == "suffix" ]]; then
+  printf '1111111111111111111111111111111111111111\trefs/heads/main\n'
+  printf '9999999999999999999999999999999999999999\trefs/heads/evil/refs/heads/main\n'
+  printf '8888888888888888888888888888888888888888\trefs/tags/evil/refs/tags/main^{}\n'
+elif [[ "${MOCK_MODE:-}" == "ambiguous" ]]; then
+  printf '1111111111111111111111111111111111111111\trefs/heads/v1\n'
+  printf '2222222222222222222222222222222222222222\trefs/tags/v1\n'
+elif [[ "${MOCK_MODE:-}" == "head" ]]; then
+  printf '3333333333333333333333333333333333333333\tHEAD\n'
+  printf '4444444444444444444444444444444444444444\trefs/heads/HEAD\n'
+fi
+EOF
+  chmod +x "$fake_bin/git"
+
+  PATH="$fake_bin:$PATH" MOCK_MODE=suffix run resolve_git_ref 'https://github.com/org/repo.git' 'main'
+  [ "$status" -eq 0 ]
+  [ "$output" == '1111111111111111111111111111111111111111' ]
+
+  PATH="$fake_bin:$PATH" MOCK_MODE=ambiguous run resolve_git_ref 'https://github.com/org/repo.git' 'v1'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'ambiguous'* ]]
+
+  PATH="$fake_bin:$PATH" MOCK_MODE=head run resolve_git_ref 'https://github.com/org/repo.git' 'HEAD'
+  [ "$status" -eq 0 ]
+  [ "$output" == '3333333333333333333333333333333333333333' ]
+}

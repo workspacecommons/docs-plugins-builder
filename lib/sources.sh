@@ -20,8 +20,10 @@ yaml() {
 # content digest, not by a version string, so the relaxation lives here
 # instead of inside validate_plugin_pins.
 read_plugins() {
-  local list="$1" entry kind url ref sha subdir token out="" pins=""
+  local list="$1" entries entry kind url ref sha subdir path token out="" pins=""
+  entries=$(yaml -o=json -I 0 "$list // [] | .[]") || return 1
   while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
     subdir=""
     kind=$(classify_plugin_entry "$entry") || return 1
     case "$kind" in
@@ -34,6 +36,12 @@ read_plugins() {
         ref=$(sed -n 's/.*"ref":"\([^"]*\)".*/\1/p' <<< "$entry")
         subdir=$(sed -n 's/.*"subdirectory":"\([^"]*\)".*/\1/p' <<< "$entry")
         [[ -n "$ref" ]] || { printf 'error: plugin entry %s is missing its ref\n' "$entry" >&2; return 1; }
+        validate_git_url "$url" || return 1
+        validate_git_ref "$ref" || return 1
+        if [[ -n "$subdir" ]] && { [[ "$subdir" == /* || "$subdir" == ".." || "$subdir" == ../* || "$subdir" == */.. || "$subdir" == */../* ]] || [[ "$subdir" =~ [[:space:][:cntrl:]] ]]; }; then
+          printf 'error: subdirectory "%s" must be a relative path without whitespace inside the source root\n' "$subdir" >&2
+          return 1
+        fi
         sha=$(resolve_git_ref "$url" "$ref") || return 1
         token="$url@$sha"
         if [[ -n "$subdir" ]]; then
@@ -47,7 +55,7 @@ read_plugins() {
         ;;
     esac
     out="$out $token"
-  done < <(yaml -o=json -I 0 "$list // [] | .[]")
+  done <<< "$entries"
   validate_plugin_pins "${pins# }" || return 1
   printf '%s\n' "${out# }"
 }
@@ -57,56 +65,96 @@ read_plugins() {
 # recognized where its keys are visible, its resolved content hash alone
 # gives no clue.
 local_plugin_paths() {
-  local list="$1" entry kind path
+  local list="$1" entries entry kind path
+  entries=$(yaml -o=json -I 0 "$list // [] | .[]") || return 1
   while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
     kind=$(classify_plugin_entry "$entry") || return 1
     if [[ "$kind" == local ]]; then
       path=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' <<< "$entry")
       printf '%s\n' "$path"
     fi
-  done < <(yaml -o=json -I 0 "$list // [] | .[]")
+  done <<< "$entries"
 }
 
 load_env() {
+  local local_backend local_frontend
   [[ -f "$CONFIG_FILE" ]] || { printf 'error: %s not found\n' "$CONFIG_FILE" >&2; return 1; }
-  NAME=$(yaml '.name // ""')
-  DOCS_REPOSITORY=$(yaml '.docs.repository // ""')
-  DOCS_VERSION=$(yaml '.docs.version // ""')
+  NAME=$(yaml '.name // ""') || return 1
+  DOCS_REPOSITORY=$(yaml '.docs.repository // ""') || return 1
+  DOCS_VERSION=$(yaml '.docs.version // ""') || return 1
   BACKEND_PLUGINS=$(read_plugins '.plugins.backend') || return 1
   FRONTEND_PLUGINS=$(read_plugins '.plugins.frontend') || return 1
   # A local plugin packs from an unversioned folder, so push refuses such a
   # build before login; the paths are flag and refusal text in one, kept
   # apart from UNRELEASED so the two refuse conditions never merge.
-  LOCAL_PLUGINS=$({ local_plugin_paths '.plugins.backend'; local_plugin_paths '.plugins.frontend'; } | tr '\n' ' ') || return 1
-  PLUGIN_APPS=$(yaml '.apps // [] | join(" ")')
+  local_backend=$(local_plugin_paths '.plugins.backend') || return 1
+  local_frontend=$(local_plugin_paths '.plugins.frontend') || return 1
+  LOCAL_PLUGINS=$(printf '%s\n%s\n' "$local_backend" "$local_frontend" | awk 'NF' | tr '\n' ' ')
+  LOCAL_PLUGINS="${LOCAL_PLUGINS% }"
+  PLUGIN_APPS=$(yaml '.apps // [] | join(" ")') || return 1
   # REGISTRY exported in the calling environment (CI) outranks the file.
   if [[ ! -v REGISTRY ]]; then
-    REGISTRY=$(yaml '.registry // ""')
+    REGISTRY=$(yaml '.registry // ""') || return 1
   fi
   [[ -n "$NAME" ]] || { printf 'error: %s is missing "name"\n' "$CONFIG_FILE" >&2; return 1; }
   [[ -n "$DOCS_REPOSITORY" ]] || { printf 'error: %s is missing "docs.repository"\n' "$CONFIG_FILE" >&2; return 1; }
-  classify_docs_version "$DOCS_VERSION" > /dev/null
+  validate_git_url "$DOCS_REPOSITORY" || return 1
+  classify_docs_version "$DOCS_VERSION" > /dev/null || return 1
   export NAME DOCS_REPOSITORY DOCS_VERSION BACKEND_PLUGINS FRONTEND_PLUGINS PLUGIN_APPS REGISTRY LOCAL_PLUGINS
 }
 
 # Resolves <ref> in <repo> to a full commit SHA: a bare 40-hex value is
 # confirmed by a one-commit fetch into a throwaway git init and returned
 # unchanged (`git ls-remote` lists refs, not arbitrary commits); any other
-# ref goes through ls-remote, which only peels an annotated tag when its
-# ^{} pattern is asked for, so both patterns are passed and the peeled
-# line wins.
+# ref goes through ls-remote against exact branch/tag refspecs, refusing
+# ambiguous branch+tag collisions and preferring peeled annotated tags.
 resolve_git_ref() {
-  local repo="$1" ref="$2" kind out sha tmp
+  local repo="$1" ref="$2" kind out sha tmp head_sha tag_sha peeled_sha line_sha line_ref
+  local expected_head="" expected_tag="" expected_peeled=""
+  local -a patterns
+  validate_git_url "$repo" || return 1
+  validate_git_ref "$ref" || return 1
   kind=$(classify_git_ref "$ref")
   if [[ "$kind" == ref ]]; then
-    out=$(git ls-remote "$repo" "$ref" "$ref^{}")
-    sha=$(printf '%s\n' "$out" | awk '$2 ~ /\^\{\}$/ {p=$1} $2 !~ /\^\{\}$/ {l=$1} END {print (p ? p : l)}')
+    if [[ "$ref" == HEAD ]]; then
+      expected_head="HEAD"
+      patterns=("HEAD")
+    elif [[ "$ref" == refs/* ]]; then
+      expected_tag="$ref"
+      expected_peeled="$ref^{}"
+      patterns=("$ref" "$ref^{}")
+    else
+      expected_head="refs/heads/$ref"
+      expected_tag="refs/tags/$ref"
+      expected_peeled="refs/tags/$ref^{}"
+      patterns=("$expected_head" "$expected_tag" "$expected_peeled")
+    fi
+    out=$(git -c protocol.file.allow=never -c protocol.ext.allow=never ls-remote -- "$repo" "${patterns[@]}") || return 1
+    head_sha="" tag_sha="" peeled_sha=""
+    while IFS=$'\t' read -r line_sha line_ref; do
+      [[ -n "$line_sha" ]] || continue
+      if [[ -n "$expected_peeled" && "$line_ref" == "$expected_peeled" ]]; then
+        peeled_sha="$line_sha"
+      elif [[ -n "$expected_head" && "$line_ref" == "$expected_head" ]]; then
+        head_sha="$line_sha"
+      elif [[ -n "$expected_tag" && "$line_ref" == "$expected_tag" ]]; then
+        tag_sha="$line_sha"
+      fi
+    done <<< "$out"
+    tag_sha="${peeled_sha:-$tag_sha}"
+    if [[ -n "$head_sha" && -n "$tag_sha" && "$head_sha" != "$tag_sha" ]]; then
+      printf 'error: ref "%s" is ambiguous in %s (matches both a branch and a tag); use refs/heads/%s or refs/tags/%s\n' \
+        "$ref" "$repo" "$ref" "$ref" >&2
+      return 1
+    fi
+    sha="${tag_sha:-$head_sha}"
     [[ -n "$sha" ]] || { printf 'error: %s not found in %s\n' "$ref" "$repo" >&2; return 1; }
     printf '%s\n' "$sha"
   else
-    tmp=$(mktemp -d)
-    git init -q "$tmp"
-    if ! git -C "$tmp" fetch -q --depth=1 "$repo" "$ref" 2> /dev/null; then
+    tmp=$(mktemp -d) || return 1
+    if ! git init -q "$tmp" \
+      || ! git -C "$tmp" -c protocol.file.allow=never -c protocol.ext.allow=never fetch -q --depth=1 -- "$repo" "$ref" 2> /dev/null; then
       rm -rf "$tmp"
       printf 'error: commit %s not found in %s\n' "$ref" "$repo" >&2
       return 1
@@ -119,8 +167,9 @@ resolve_git_ref() {
 # A semver resolves as the peeled tag v<version>; a bare SHA is verified by
 # resolve_git_ref's fetch path, shared with plugin refs.
 resolve_docs_sha() {
-  local repo="$1" version="$2"
-  if [[ "$(classify_docs_version "$version")" == semver ]]; then
+  local repo="$1" version="$2" kind
+  kind=$(classify_docs_version "$version") || return 1
+  if [[ "$kind" == semver ]]; then
     resolve_git_ref "$repo" "refs/tags/v$version"
   else
     resolve_git_ref "$repo" "$version"
@@ -133,9 +182,11 @@ resolve_docs_sha() {
 # Only build calls this; a preview must not run npm pack or pip wheel,
 # which is why plan keeps the resolved references instead.
 pack_plugin_list() {
-  local list="$1" kind="$2" entry entry_kind url ref subdir path sha src tmp
+  local list="$1" kind="$2" entries entry entry_kind url ref subdir path sha src tmp
   local args=""
+  entries=$(yaml -o=json -I 0 "$list // [] | .[]") || return 1
   while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
     subdir=""
     entry_kind=$(classify_plugin_entry "$entry") || return 1
     case "$entry_kind" in
@@ -158,14 +209,14 @@ pack_plugin_list() {
         src=$(local_plugin_path "$path" "$subdir") || return 1
         # npm pack and pip wheel write build metadata into their source, so
         # a local plugin packs from a throwaway copy, never in place.
-        tmp=$(mktemp -d)
+        tmp=$(mktemp -d) || return 1
         tar -C "$src" --exclude=.git --exclude=node_modules -cf - . \
           | tar -C "$tmp" -xf - || { rm -rf "$tmp"; return 1; }
         args="$args $(pack_plugin_source "$tmp" "$kind")" || { rm -rf "$tmp"; return 1; }
         rm -rf "$tmp"
         ;;
     esac
-  done < <(yaml -o=json -I 0 "$list // [] | .[]")
+  done <<< "$entries"
   printf '%s\n' "${args# }"
 }
 
@@ -175,18 +226,18 @@ pack_plugin_list() {
 # that stays. The caller removes the folder once it has been packed.
 materialize_git_source() {
   local url="$1" sha="$2" subdir="$3" tmp
-  tmp=$(mktemp -d)
-  git init -q "$tmp"
-  git -C "$tmp" fetch -q --depth=1 "$url" "$sha" || {
+  validate_git_url "$url" || return 1
+  validate_git_ref "$sha" || return 1
+  tmp=$(mktemp -d) || return 1
+  git init -q "$tmp" || { rm -rf "$tmp"; return 1; }
+  git -C "$tmp" -c protocol.file.allow=never -c protocol.ext.allow=never fetch -q --depth=1 -- "$url" "$sha" || {
     rm -rf "$tmp"
     printf 'error: could not fetch %s at %s\n' "$url" "$sha" >&2
     return 1
   }
-  git -C "$tmp" checkout -q FETCH_HEAD
-  if [[ -n "$subdir" && ! -d "$tmp/$subdir" ]]; then
-    rm -rf "$tmp"
-    printf 'error: subdirectory %s not found in %s\n' "$subdir" "$url" >&2
-    return 1
+  git -C "$tmp" checkout -q FETCH_HEAD || { rm -rf "$tmp"; return 1; }
+  if [[ -n "$subdir" ]]; then
+    confine_subdir "$tmp" "$subdir" || { rm -rf "$tmp"; return 1; }
   fi
   printf '%s\n' "$tmp"
 }

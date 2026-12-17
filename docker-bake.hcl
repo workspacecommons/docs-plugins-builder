@@ -6,6 +6,12 @@ variable "BACKEND_PLUGINS" {}
 variable "FRONTEND_PLUGINS" {}
 variable "BACKEND_PLUGIN_ARGS" {}
 variable "FRONTEND_PLUGIN_ARGS" {}
+variable "PLUGINS_DIR" {
+  default = ".builder/plugins/"
+}
+variable "TEST_TAG" {
+  default = "docs-backend-development:latest"
+}
 variable "REGISTRY" {}
 variable "TAG" {}
 variable "VERSION" {}
@@ -45,7 +51,7 @@ target "backend" {
   # Named build context the Docs Dockerfiles' plugin stage consumes; ./builder
   # build drops the packed wheels and tarballs into .builder/plugins/ first.
   contexts = {
-    plugins = ".builder/plugins/"
+    plugins = "${PLUGINS_DIR}"
   }
   args = {
     DOCS_BACKEND_PLUGINS = "${BACKEND_PLUGIN_ARGS}"
@@ -67,7 +73,7 @@ target "frontend" {
   dockerfile = "src/frontend/Dockerfile"
   target     = "frontend-production"
   contexts = {
-    plugins = ".builder/plugins/"
+    plugins = "${PLUGINS_DIR}"
   }
   args = {
     DOCS_FRONTEND_PLUGINS = "${FRONTEND_PLUGIN_ARGS}"
@@ -88,5 +94,5 @@ target "frontend" {
 target "backend-test" {
   inherits = ["backend"]
   target   = "backend-development"
-  tags     = ["docs-backend-development:latest"]
+  tags     = ["${TEST_TAG}"]
 }

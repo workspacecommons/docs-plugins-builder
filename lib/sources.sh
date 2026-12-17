@@ -20,14 +20,16 @@ yaml() {
 # content digest, not by a version string, so the relaxation lives here
 # instead of inside validate_plugin_pins.
 read_plugins() {
-  local list="$1" entry kind url ref sha subdir token out="" pins=""
+  local list="$1" entries entry kind url ref sha subdir path token clean_url out="" pins=""
+  entries=$(yaml -o=json -I 0 "$list | select(tag == \"!!null\" or tag == \"!!seq\" or error(\"$list must be a YAML list\")) | (. // []) | .[]") || return 1
   while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
     subdir=""
     kind=$(classify_plugin_entry "$entry") || return 1
     case "$kind" in
       published)
-        token=$entry
-        pins="$pins $token"
+        pins="$pins $entry"
+        token=$(strip_token_list_credentials "$entry")
         ;;
       git)
         url=$(sed -n 's/.*"git":"\([^"]*\)".*/\1/p' <<< "$entry")
@@ -35,7 +37,8 @@ read_plugins() {
         subdir=$(sed -n 's/.*"subdirectory":"\([^"]*\)".*/\1/p' <<< "$entry")
         [[ -n "$ref" ]] || { printf 'error: plugin entry %s is missing its ref\n' "$entry" >&2; return 1; }
         sha=$(resolve_git_ref "$url" "$ref") || return 1
-        token="$url@$sha"
+        clean_url=$(strip_url_credentials "$url")
+        token="$clean_url@$sha"
         if [[ -n "$subdir" ]]; then
           token="$token#$subdir"
         fi
@@ -47,7 +50,7 @@ read_plugins() {
         ;;
     esac
     out="$out $token"
-  done < <(yaml -o=json -I 0 "$list // [] | .[]")
+  done <<< "$entries"
   validate_plugin_pins "${pins# }" || return 1
   printf '%s\n' "${out# }"
 }
@@ -57,35 +60,41 @@ read_plugins() {
 # recognized where its keys are visible, its resolved content hash alone
 # gives no clue.
 local_plugin_paths() {
-  local list="$1" entry kind path
+  local list="$1" entries entry kind path
+  entries=$(yaml -o=json -I 0 "$list // [] | .[]") || return 1
   while IFS= read -r entry; do
+    [[ -n "$entry" ]] || continue
     kind=$(classify_plugin_entry "$entry") || return 1
     if [[ "$kind" == local ]]; then
       path=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' <<< "$entry")
       printf '%s\n' "$path"
     fi
-  done < <(yaml -o=json -I 0 "$list // [] | .[]")
+  done <<< "$entries"
 }
 
 load_env() {
+  local local_backend local_frontend
   [[ -f "$CONFIG_FILE" ]] || { printf 'error: %s not found\n' "$CONFIG_FILE" >&2; return 1; }
-  NAME=$(yaml '.name // ""')
-  DOCS_REPOSITORY=$(yaml '.docs.repository // ""')
-  DOCS_VERSION=$(yaml '.docs.version // ""')
+  NAME=$(yaml '.name // ""') || return 1
+  DOCS_REPOSITORY=$(yaml '.docs.repository // ""') || return 1
+  DOCS_VERSION=$(yaml '.docs.version // ""') || return 1
   BACKEND_PLUGINS=$(read_plugins '.plugins.backend') || return 1
   FRONTEND_PLUGINS=$(read_plugins '.plugins.frontend') || return 1
   # A local plugin packs from an unversioned folder, so push refuses such a
   # build before login; the paths are flag and refusal text in one, kept
   # apart from UNRELEASED so the two refuse conditions never merge.
-  LOCAL_PLUGINS=$({ local_plugin_paths '.plugins.backend'; local_plugin_paths '.plugins.frontend'; } | tr '\n' ' ') || return 1
-  PLUGIN_APPS=$(yaml '.apps // [] | join(" ")')
+  local_backend=$(local_plugin_paths '.plugins.backend') || return 1
+  local_frontend=$(local_plugin_paths '.plugins.frontend') || return 1
+  LOCAL_PLUGINS=$(printf '%s\n%s\n' "$local_backend" "$local_frontend" | awk '/./' | tr '\n' ' ') || return 1
+  LOCAL_PLUGINS="${LOCAL_PLUGINS% }"
+  PLUGIN_APPS=$(yaml '.apps // [] | join(" ")') || return 1
   # REGISTRY exported in the calling environment (CI) outranks the file.
   if [[ -z "${REGISTRY+x}" ]]; then
-    REGISTRY=$(yaml '.registry // ""')
+    REGISTRY=$(yaml '.registry // ""') || return 1
   fi
   [[ -n "$NAME" ]] || { printf 'error: %s is missing "name"\n' "$CONFIG_FILE" >&2; return 1; }
   [[ -n "$DOCS_REPOSITORY" ]] || { printf 'error: %s is missing "docs.repository"\n' "$CONFIG_FILE" >&2; return 1; }
-  classify_docs_version "$DOCS_VERSION" > /dev/null
+  classify_docs_version "$DOCS_VERSION" > /dev/null || return 1
   export NAME DOCS_REPOSITORY DOCS_VERSION BACKEND_PLUGINS FRONTEND_PLUGINS PLUGIN_APPS REGISTRY LOCAL_PLUGINS
 }
 
@@ -96,19 +105,19 @@ load_env() {
 # ^{} pattern is asked for, so both patterns are passed and the peeled
 # line wins.
 resolve_git_ref() {
-  local repo="$1" ref="$2" kind out sha tmp
+  local repo="$1" ref="$2" kind out sha tmp clean_repo
+  clean_repo=$(strip_url_credentials "$repo")
   kind=$(classify_git_ref "$ref")
   if [[ "$kind" == ref ]]; then
-    out=$(git ls-remote "$repo" "$ref" "$ref^{}")
+    out=$(git ls-remote "$repo" "$ref" "$ref^{}") || return 1
     sha=$(printf '%s\n' "$out" | awk '$2 ~ /\^\{\}$/ {p=$1} $2 !~ /\^\{\}$/ {l=$1} END {print (p ? p : l)}')
-    [[ -n "$sha" ]] || { printf 'error: %s not found in %s\n' "$ref" "$repo" >&2; return 1; }
+    [[ -n "$sha" ]] || { printf 'error: %s not found in %s\n' "$ref" "$clean_repo" >&2; return 1; }
     printf '%s\n' "$sha"
   else
-    tmp=$(mktemp -d)
-    git init -q "$tmp"
-    if ! git -C "$tmp" fetch -q --depth=1 "$repo" "$ref" 2> /dev/null; then
+    tmp=$(mktemp -d) || return 1
+    if ! git init -q "$tmp" || ! git -C "$tmp" fetch -q --depth=1 "$repo" "$ref" 2> /dev/null; then
       rm -rf "$tmp"
-      printf 'error: commit %s not found in %s\n' "$ref" "$repo" >&2
+      printf 'error: commit %s not found in %s\n' "$ref" "$clean_repo" >&2
       return 1
     fi
     rm -rf "$tmp"
@@ -127,18 +136,29 @@ resolve_docs_sha() {
   fi
 }
 
-# Packed form of one plugin list, iterated the way read_plugins iterates
-# it: published specifiers (already exact pins) pass through verbatim, each
-# git or local entry is materialized and packed into .builder/plugins/.
-# Only build calls this; a preview must not run npm pack or pip wheel,
-# which is why plan keeps the resolved references instead.
-pack_plugin_list() {
-  local list="$1" kind="$2" resolved="${3:-}" entries entry entry_kind url ref subdir path sha src tmp tok
-  local args="" idx=0
-  local -a resolved_arr=()
-  if [[ -n "$resolved" ]]; then
-    read -r -a resolved_arr <<< "$resolved"
+# Consumes one exact resolved entry prefix from the caller's `remaining` string
+# so multi-pin strings, spaces in subdirectories, and `#` in URLs never drift.
+consume_resolved_prefix() {
+  local expected="$1"
+  if [[ "$remaining" == "$expected" ]]; then
+    remaining=""
+  elif [[ "$remaining" == "$expected "* ]]; then
+    remaining="${remaining#"$expected "}"
+  else
+    printf 'error: resolved plugin list mismatch (expected "%s")\n' "$expected" >&2
+    return 1
   fi
+}
+
+# Packed form of one plugin list, walked strictly in lockstep with the
+# resolved provenance list `load_env` produced: published specifiers pass
+# through verbatim after matching their sanitized entry, git entries fetch the
+# exact resolved SHA and verify subdirectory parity, and local entries re-hash
+# their staged copy before packing.
+pack_plugin_list() {
+  local list="$1" kind="$2" resolved="${3:-}" entries entry entry_kind url subdir path sha src tmp
+  local clean_entry clean_url tail expected expected_digest actual_digest
+  local remaining="$resolved" args=""
   entries=$(yaml -o=json -I 0 "$list // [] | .[]") || return 1
   while IFS= read -r entry; do
     [[ -n "$entry" ]] || continue
@@ -146,27 +166,26 @@ pack_plugin_list() {
     entry_kind=$(classify_plugin_entry "$entry") || return 1
     case "$entry_kind" in
       published)
+        clean_entry=$(strip_token_list_credentials "$entry")
+        consume_resolved_prefix "$clean_entry" || return 1
         args="$args $entry"
         ;;
       git)
         url=$(sed -n 's/.*"git":"\([^"]*\)".*/\1/p' <<< "$entry")
-        ref=$(sed -n 's/.*"ref":"\([^"]*\)".*/\1/p' <<< "$entry")
         subdir=$(sed -n 's/.*"subdirectory":"\([^"]*\)".*/\1/p' <<< "$entry")
-        if [[ -n "$resolved" ]]; then
-          tok="${resolved_arr[$idx]:-}"
-          if [[ "$tok" != "$url@"* ]]; then
-            printf 'error: resolved plugin token mismatch for %s (got "%s")\n' "$url" "$tok" >&2
-            return 1
-          fi
-          tok="${tok%%#*}"
-          sha="${tok##*@}"
-          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-            printf 'error: invalid resolved commit SHA "%s" for %s\n' "$sha" "$url" >&2
-            return 1
-          fi
-        else
-          sha=$(resolve_git_ref "$url" "$ref") || return 1
+        clean_url=$(strip_url_credentials "$url")
+        if [[ "$remaining" != "$clean_url@"* ]]; then
+          printf 'error: resolved plugin token mismatch for %s\n' "$clean_url" >&2
+          return 1
         fi
+        tail="${remaining#"$clean_url@"}"
+        sha="${tail:0:40}"
+        if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+          printf 'error: invalid resolved commit SHA "%s" for %s\n' "$sha" "$clean_url" >&2
+          return 1
+        fi
+        expected="$clean_url@$sha${subdir:+#$subdir}"
+        consume_resolved_prefix "$expected" || return 1
         tmp=$(materialize_git_source "$url" "$sha" "$subdir") || return 1
         src="$tmp${subdir:+/$subdir}"
         args="$args $(pack_plugin_source "$src" "$kind")" || { rm -rf "$tmp"; return 1; }
@@ -175,18 +194,38 @@ pack_plugin_list() {
       local)
         path=$(sed -n 's/.*"path":"\([^"]*\)".*/\1/p' <<< "$entry")
         subdir=$(sed -n 's/.*"subdirectory":"\([^"]*\)".*/\1/p' <<< "$entry")
+        expected_digest="${remaining:0:64}"
+        if ! [[ "$expected_digest" =~ ^[0-9a-f]{64}$ ]]; then
+          printf 'error: invalid resolved digest for local plugin %s\n' "$path" >&2
+          return 1
+        fi
+        consume_resolved_prefix "$expected_digest" || return 1
         src=$(local_plugin_path "$path" "$subdir") || return 1
         # npm pack and pip wheel write build metadata into their source, so
-        # a local plugin packs from a throwaway copy, never in place.
+        # a local plugin packs from a throwaway copy owned by the calling user
+        # (-o drops original ownership under sudo so --cap-drop=ALL can write).
         tmp=$(mktemp -d) || return 1
-        tar -C "$src" --exclude=.git --exclude=node_modules -cf - . \
-          | tar -C "$tmp" -xf - || { rm -rf "$tmp"; return 1; }
+        (
+          set -o pipefail
+          tar -C "$src" --exclude=.git --exclude=node_modules -cf - . \
+            | tar -C "$tmp" -xof -
+        ) || { rm -rf "$tmp"; return 1; }
+        actual_digest=$(hash_dir "$tmp") || { rm -rf "$tmp"; return 1; }
+        if [[ "$actual_digest" != "$expected_digest" ]]; then
+          rm -rf "$tmp"
+          printf 'error: local plugin %s changed during build (expected %s, got %s)\n' \
+            "$path" "$expected_digest" "$actual_digest" >&2
+          return 1
+        fi
         args="$args $(pack_plugin_source "$tmp" "$kind")" || { rm -rf "$tmp"; return 1; }
         rm -rf "$tmp"
         ;;
     esac
-    idx=$((idx + 1))
   done <<< "$entries"
+  if [[ -n "$remaining" ]]; then
+    printf 'error: resolved plugin list has unconsumed entries: %s\n' "$remaining" >&2
+    return 1
+  fi
   printf '%s\n' "${args# }"
 }
 
@@ -195,18 +234,19 @@ pack_plugin_list() {
 # the one-commit fetch resolve_git_ref uses is repeated into a checkout
 # that stays. The caller removes the folder once it has been packed.
 materialize_git_source() {
-  local url="$1" sha="$2" subdir="$3" tmp
-  tmp=$(mktemp -d)
-  git init -q "$tmp"
+  local url="$1" sha="$2" subdir="$3" tmp clean_url
+  clean_url=$(strip_url_credentials "$url")
+  tmp=$(mktemp -d) || return 1
+  git init -q "$tmp" || { rm -rf "$tmp"; return 1; }
   git -C "$tmp" fetch -q --depth=1 "$url" "$sha" || {
     rm -rf "$tmp"
-    printf 'error: could not fetch %s at %s\n' "$url" "$sha" >&2
+    printf 'error: could not fetch %s at %s\n' "$clean_url" "$sha" >&2
     return 1
   }
-  git -C "$tmp" checkout -q FETCH_HEAD
+  git -C "$tmp" checkout -q FETCH_HEAD || { rm -rf "$tmp"; return 1; }
   if [[ -n "$subdir" && ! -d "$tmp/$subdir" ]]; then
     rm -rf "$tmp"
-    printf 'error: subdirectory %s not found in %s\n' "$subdir" "$url" >&2
+    printf 'error: subdirectory %s not found in %s\n' "$subdir" "$clean_url" >&2
     return 1
   fi
   printf '%s\n' "$tmp"
@@ -220,8 +260,9 @@ materialize_git_source() {
 # tools write stays deletable by the host; the source mount must be
 # writable, which is why pack_plugin_list packs a local entry from a copy.
 pack_plugin_source() {
-  local src="$1" kind="$2" json name filename out_tmp artifact
+  local src="$1" kind="$2" json name filename out_tmp artifact host_plugins_dir="$PLUGINS_DIR"
   local -a wheels
+  [[ "$host_plugins_dir" == /* ]] || host_plugins_dir="$PWD/$host_plugins_dir"
   out_tmp=$(mktemp -d) || return 1
   if [[ "$kind" == frontend ]]; then
     json=$(docker run --rm --cap-drop=ALL --security-opt=no-new-privileges \
@@ -236,12 +277,12 @@ pack_plugin_source() {
       printf 'error: npm pack wrote no valid package name or tarball filename for %s\n' "$src" >&2
       return 1
     fi
-    if [[ -e "$PLUGINS_DIR/$filename" ]]; then
+    if [[ -e "$host_plugins_dir/$filename" ]]; then
       rm -rf "$out_tmp"
       printf 'error: duplicate packed frontend artifact %s\n' "$filename" >&2
       return 1
     fi
-    mv "$out_tmp/$filename" "$PLUGINS_DIR/$filename" || { rm -rf "$out_tmp"; return 1; }
+    mv "$out_tmp/$filename" "$host_plugins_dir/$filename" || { rm -rf "$out_tmp"; return 1; }
     rm -rf "$out_tmp"
     printf '%s@/plugins/%s\n' "$name" "$filename"
   else
@@ -261,27 +302,41 @@ pack_plugin_source() {
       return 1
     fi
     artifact=$(basename "${wheels[0]}")
-    if [[ -e "$PLUGINS_DIR/$artifact" ]]; then
+    if [[ -e "$host_plugins_dir/$artifact" ]]; then
       rm -rf "$out_tmp"
       printf 'error: duplicate packed backend wheel %s\n' "$artifact" >&2
       return 1
     fi
-    mv "${wheels[0]}" "$PLUGINS_DIR/$artifact" || { rm -rf "$out_tmp"; return 1; }
+    mv "${wheels[0]}" "$host_plugins_dir/$artifact" || { rm -rf "$out_tmp"; return 1; }
     rm -rf "$out_tmp"
     printf '/plugins/%s\n' "$artifact"
   fi
 }
 
-# The build-only entry point: wipes .builder/plugins/ so no stale artifact
-# leaks into the bake context, packs every git/local source of both lists
-# into it, and exports BACKEND_PLUGIN_ARGS / FRONTEND_PLUGIN_ARGS for the
-# Docs Dockerfiles while preserving BACKEND_PLUGINS / FRONTEND_PLUGINS so
-# OCI labels keep the resolved commit SHAs and content digests.
+# The build/test packing entry point: wipes $PLUGINS_DIR so no stale artifact
+# leaks into the bake context, packs every git/local source of the requested
+# side(s) (`all`, `backend`, or `frontend`) into it, and exports
+# BACKEND_PLUGIN_ARGS / FRONTEND_PLUGIN_ARGS while preserving BACKEND_PLUGINS /
+# FRONTEND_PLUGINS so OCI labels keep the sanitized provenance.
 pack_plugins() {
-  rm -rf "$PLUGINS_DIR"
-  mkdir -p "$PLUGINS_DIR"
-  BACKEND_PLUGIN_ARGS=$(pack_plugin_list '.plugins.backend' backend "${BACKEND_PLUGINS:-}") || return 1
-  FRONTEND_PLUGIN_ARGS=$(pack_plugin_list '.plugins.frontend' frontend "${FRONTEND_PLUGINS:-}") || return 1
+  local side="${1:-all}" host_plugins_dir="${PLUGINS_DIR:-}"
+  if [[ -z "$host_plugins_dir" ]]; then
+    printf 'error: PLUGINS_DIR must be set before packing plugins\n' >&2
+    return 1
+  fi
+  [[ "$host_plugins_dir" == /* ]] || host_plugins_dir="$PWD/$host_plugins_dir"
+  if [[ "$host_plugins_dir" != "$PWD/.builder/plugins" && "$host_plugins_dir" != "$PWD/.builder/plugins/"* ]]; then
+    printf 'error: refusing to wipe PLUGINS_DIR outside .builder/plugins: %s\n' "$host_plugins_dir" >&2
+    return 1
+  fi
+  mkdir -p "$host_plugins_dir" || return 1
+  find "$host_plugins_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || return 1
+  if [[ "$side" == all || "$side" == backend ]]; then
+    BACKEND_PLUGIN_ARGS=$(pack_plugin_list '.plugins.backend' backend "${BACKEND_PLUGINS:-}") || return 1
+  fi
+  if [[ "$side" == all || "$side" == frontend ]]; then
+    FRONTEND_PLUGIN_ARGS=$(pack_plugin_list '.plugins.frontend' frontend "${FRONTEND_PLUGINS:-}") || return 1
+  fi
   export BACKEND_PLUGIN_ARGS FRONTEND_PLUGIN_ARGS
 }
 

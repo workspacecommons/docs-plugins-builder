@@ -333,3 +333,114 @@ setup() {
   run grep -Fq 'PLUGIN_APPS:?' docker/smoke-compose.yml
   [ "$status" -eq 1 ]
 }
+
+@test "strip_url_credentials removes secrets from scheme URLs while preserving ssh usernames, paths, and non-URL specifiers" {
+  run strip_url_credentials 'https://bot:SECRET@git.example.com/org/plugin.git'
+  [ "$output" == 'https://git.example.com/org/plugin.git' ]
+  run strip_url_credentials 'https://ghp_SECRET@github.com/org/plugin.git'
+  [ "$output" == 'https://github.com/org/plugin.git' ]
+  run strip_url_credentials 'https://user:p@ss@git.example.com:8443/org/plugin.git'
+  [ "$output" == 'https://git.example.com:8443/org/plugin.git' ]
+  run strip_url_credentials 'ssh://deploy:pass@forge.example/org/plugin.git'
+  [ "$output" == 'ssh://deploy@forge.example/org/plugin.git' ]
+  run strip_url_credentials 'ssh://git@github.com/org/plugin.git'
+  [ "$output" == 'ssh://git@github.com/org/plugin.git' ]
+  run strip_url_credentials 'https://example.com/@scope/pkg@1.0.0.tgz'
+  [ "$output" == 'https://example.com/@scope/pkg@1.0.0.tgz' ]
+  run strip_url_credentials '@workspacecommons/docs-plugin-lti@0.1.0'
+  [ "$output" == '@workspacecommons/docs-plugin-lti@0.1.0' ]
+  run strip_url_credentials 'git@github.com:org/plugin.git'
+  [ "$output" == 'git@github.com:org/plugin.git' ]
+}
+
+@test "test packs only backend plugins into an isolated staging dir and uses a per-run image tag" {
+  prepare_bake() {
+    DOCS_REPOSITORY='https://github.com/org/docs.git'
+    BACKEND_PLUGINS='https://github.com/org/p.git@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#backend'
+    FRONTEND_PLUGINS='https://github.com/org/p.git@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#frontend'
+    BACKEND_PLUGIN_ARGS="$BACKEND_PLUGINS"
+    FRONTEND_PLUGIN_ARGS="$FRONTEND_PLUGINS"
+  }
+  pack_plugin_list() {
+    [[ "$2" == backend ]] && echo '/plugins/p-1.whl' || return 1
+  }
+  docker() {
+    if [[ "$1" == buildx ]]; then
+      printf 'target=%s arg=%s label=%s dir=%s tag=%s\n' "${!#}" "$BACKEND_PLUGIN_ARGS" "$BACKEND_PLUGINS" "$PLUGINS_DIR" "$TEST_TAG"
+    elif [[ "$1" == run ]]; then
+      printf 'ran=%s\n' "$5"
+    fi
+  }
+  TEST_COMMAND=true run test
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'target=backend-test arg=/plugins/p-1.whl label=https://github.com/org/p.git@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#backend dir=.builder/plugins/run.'*' tag=docs-backend-development:test-'* ]]
+  [[ "$output" == *'ran=docs-backend-development:test-'* ]]
+  [[ "$output" != *'frontend'* ]]
+}
+
+@test "pack_plugins refuses an empty or out-of-tree PLUGINS_DIR" {
+  PLUGINS_DIR='' run pack_plugins
+  [ "$status" -eq 1 ]
+  PLUGINS_DIR='.' run pack_plugins
+  [ "$status" -eq 1 ]
+  PLUGINS_DIR='/tmp/not-builder-plugins' run pack_plugins
+  [ "$status" -eq 1 ]
+}
+
+@test "smoke refuses an empty or whitespace-only apps list when plugins are configured, and allows it when no plugins exist" {
+  load_env() {
+    NAME='lti'
+    DOCS_REPOSITORY='https://github.com/org/docs.git'
+    DOCS_VERSION='4.2.0'
+    BACKEND_PLUGINS='docs-plugin-lti==0.1.0'
+    FRONTEND_PLUGINS=''
+    PLUGIN_APPS='   '
+    REGISTRY=''
+  }
+  run smoke
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'no "apps"'* ]]
+
+  load_env() {
+    NAME='lti'
+    DOCS_REPOSITORY='https://github.com/org/docs.git'
+    DOCS_VERSION='4.2.0'
+    BACKEND_PLUGINS=''
+    FRONTEND_PLUGINS=''
+    PLUGIN_APPS=''
+    REGISTRY=''
+  }
+  resolve_docs_sha() { echo '1111111111111111111111111111111111111111'; }
+  docker() { [[ "$1" == compose && "$4" == up ]] && echo 'compose-up-ok' || true; }
+  run smoke
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'compose-up-ok'* ]]
+}
+
+@test "pack_plugin_list matches multi-pin strings, spaced subdirectories, and '#' in URLs and refuses mid-build drift" {
+  local sha1='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+  local sha2='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+  materialize_git_source() { mkdir -p "$BATS_TEST_TMPDIR/src/$3"; echo "$BATS_TEST_TMPDIR/src"; }
+  pack_plugin_source() { echo "/plugins/$(basename "$1").whl"; }
+
+  yaml() {
+    printf '%s\n' 'a==1.0 b==2.0'
+    printf '{"git":"https://bot:SECRET@example.com/h#sh","ref":"main","subdirectory":"my dir"}\n'
+    printf '{"git":"https://example.com/y.git","ref":"main","subdirectory":"one"}\n'
+  }
+  run pack_plugin_list '.plugins.backend' backend \
+    "a==1.0 b==2.0 https://example.com/h#sh@$sha1#my dir https://example.com/y.git@$sha2#one"
+  [ "$status" -eq 0 ]
+  [ "$output" == 'a==1.0 b==2.0 /plugins/my dir.whl /plugins/one.whl' ]
+
+  # Subdirectory edited mid-build must be refused
+  yaml() { printf '{"git":"https://example.com/y.git","ref":"main","subdirectory":"two"}\n'; }
+  run pack_plugin_list '.plugins.backend' backend "https://example.com/y.git@$sha2#one"
+  [ "$status" -eq 1 ]
+
+  # Removed published entry must be refused (unconsumed tail)
+  yaml() { printf '%s\n' 'a==1.0'; }
+  run pack_plugin_list '.plugins.backend' backend 'a==1.0 b==2.0'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'unconsumed'* ]]
+}

@@ -23,7 +23,7 @@ validate_plugin_pins() {
   local list="$1" token
   local -a tokens
   read -r -a tokens <<< "$list"
-  for token in "${tokens[@]}"; do
+  for token in ${tokens[@]+"${tokens[@]}"}; do
     if [[ "$token" == *"://"* ]] \
       || [[ "$token" =~ ^[^@[:space:]=/]+==[[:digit:]][^=[:space:]]*$ ]] \
       || [[ "$token" =~ ^@[^@[:space:]/]+/[^@[:space:]/]+@[[:digit:]][^@[:space:]]*$ ]] \
@@ -64,6 +64,75 @@ classify_plugin_entry() {
   return 1
 }
 
+# Portable SHA-256 helpers (Linux sha256sum, macOS shasum) so pure helpers
+# behave identically on developer laptops and Linux CI runners.
+sha256_hex() {
+  if command -v sha256sum > /dev/null 2>&1; then
+    sha256sum | cut -c1-64
+  else
+    shasum -a 256 | cut -c1-64
+  fi
+}
+
+sha256_file() {
+  sha256_hex < "$1"
+}
+
+sha256_files() {
+  if command -v sha256sum > /dev/null 2>&1; then
+    sha256sum -- "$@"
+  else
+    shasum -a 256 -- "$@"
+  fi
+}
+
+# Strips credentials from scheme:// URLs so secrets never leak into OCI image
+# labels, tags, or plan output. For ssh:// only `:password` is stripped so
+# username-only `ssh://git@host/...` references and existing tags stay intact;
+# for other schemes (e.g. https://) all userinfo is stripped since bare tokens
+# (`https://ghp_...@...`) are secrets.
+strip_url_credentials() {
+  local url="$1" scheme rest authority path userinfo hostport
+  if [[ "$url" != *"://"* ]]; then
+    printf '%s\n' "$url"
+    return
+  fi
+  scheme="${url%%://*}"
+  rest="${url#*://}"
+  if [[ "$rest" =~ ^([^/?#]*)(.*)$ ]]; then
+    authority="${BASH_REMATCH[1]}"
+    path="${BASH_REMATCH[2]}"
+  else
+    authority="$rest"
+    path=""
+  fi
+  if [[ "$authority" == *@* ]]; then
+    userinfo="${authority%@*}"
+    hostport="${authority##*@}"
+    if [[ "$scheme" == ssh ]]; then
+      userinfo="${userinfo%%:*}"
+      if [[ -n "$userinfo" ]]; then
+        authority="${userinfo}@${hostport}"
+      else
+        authority="$hostport"
+      fi
+    else
+      authority="$hostport"
+    fi
+  fi
+  printf '%s://%s%s\n' "$scheme" "$authority" "$path"
+}
+
+strip_token_list_credentials() {
+  local list="$1" token out=""
+  local -a tokens
+  read -r -a tokens <<< "$list"
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    out="$out $(strip_url_credentials "$token")"
+  done
+  printf '%s\n' "${out# }"
+}
+
 # tag = <version>-<NAME>-<hash> ('+' becomes '_', a SHA becomes
 # '<first 7 hex>'); <hash> is the first 8 hex of sha256(DOCS_SHA + both
 # plugin lists), so a moved tag or an edited pin yields a new tag instead of
@@ -72,7 +141,7 @@ compute_tag() {
   local docs_version="$1" docs_sha="$2" name="$3" backend="$4" frontend="$5"
   local kind hash
   kind=$(classify_docs_version "$docs_version") || return
-  hash=$(printf '%s%s%s' "$docs_sha" "$backend" "$frontend" | sha256sum | cut -c1-8)
+  hash=$(printf '%s%s%s' "$docs_sha" "$backend" "$frontend" | sha256_hex | cut -c1-8) || return 1
   if [[ "$kind" == semver ]]; then
     printf '%s-%s-%s\n' "${docs_version//+/_}" "$name" "$hash"
   else
@@ -104,15 +173,46 @@ local_plugin_path() {
 # root prefix keeps the digest about content, not about where the checkout
 # lives, and it reads the filesystem directly so plan can hash without
 # docker, git or a pack run.
+hash_dir() {
+  local root="$1" file esc digest
+  local -a batch=()
+  (
+    set -o pipefail
+    cd "$root" || exit 1
+    find . \( -name .git -o -name node_modules \) -prune -o -type f -print0 \
+      | LC_ALL=C sort -z \
+      | {
+          while IFS= read -r -d '' file; do
+            if [[ "$file" == *$'\n'* || "$file" == *$'\r'* || "$file" == *\\* ]]; then
+              if (( ${#batch[@]} > 0 )); then
+                sha256_files "${batch[@]}" || exit 1
+                batch=()
+              fi
+              digest=$(sha256_file "$file") || exit 1
+              esc=${file//\\/\\\\}
+              esc=${esc//$'\n'/\\n}
+              esc=${esc//$'\r'/\\r}
+              printf '\\%s  %s\n' "$digest" "$esc"
+            else
+              batch+=("$file")
+              if (( ${#batch[@]} >= 500 )); then
+                sha256_files "${batch[@]}" || exit 1
+                batch=()
+              fi
+            fi
+          done
+          if (( ${#batch[@]} > 0 )); then
+            sha256_files "${batch[@]}" || exit 1
+          fi
+        } \
+      | sha256_hex
+  ) || return 1
+}
+
 hash_local_plugin() {
   local path="$1" subdir="${2:-}" root
   root=$(local_plugin_path "$path" "$subdir") || return 1
-  (
-    cd "$root" && find . \( -name .git -o -name node_modules \) -prune -o -type f -print \
-      | LC_ALL=C sort \
-      | xargs -r sha256sum \
-      | sha256sum | cut -c1-64
-  ) || return 1
+  hash_dir "$root"
 }
 
 # Tells a git ref apart: a 40-hex value is a commit SHA that only a fetch

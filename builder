@@ -28,9 +28,9 @@ usage() { printf 'Usage: ./builder {plan | build | test | smoke | push}\n' >&2; 
 # derive tags, image names and label values in exactly one place.
 prepare_bake() {
   local kind
-  load_env
+  load_env || return 1
   DOCS_SHA=$(resolve_docs_sha "$DOCS_REPOSITORY" "$DOCS_VERSION") || return 1
-  TAG=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS")
+  TAG=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS") || return 1
   VERSION="$DOCS_VERSION"
   UNRELEASED=""
   kind=$(classify_docs_version "$DOCS_VERSION") || return 1
@@ -65,7 +65,7 @@ plan() {
 # from a file or written to an argument list.
 bake_auth_args() {
   BAKE_AUTH=()
-  if [[ "$DOCS_REPOSITORY" == git@* || "$DOCS_REPOSITORY" == ssh://* ]]; then
+  if [[ "$DOCS_REPOSITORY" == ssh://* || ( "$DOCS_REPOSITORY" != *"://"* && "$DOCS_REPOSITORY" == *@*:* ) ]]; then
     BAKE_AUTH+=(--set '*.ssh=default')
   fi
   if [[ -n "${GIT_AUTH_TOKEN:-}" ]]; then
@@ -87,7 +87,7 @@ build() {
   fi
   pack_plugins || return 1
   bake_auth_args
-  docker buildx bake --load -f docker-bake.hcl "${BAKE_AUTH[@]}" default
+  docker buildx bake --load -f docker-bake.hcl ${BAKE_AUTH[@]+"${BAKE_AUTH[@]}"} default
   backend_image=$(image_ref backend "$TAG")
   frontend_image=$(image_ref frontend "$TAG")
   printf 'built %s and %s\n' "$backend_image" "$frontend_image"
@@ -104,7 +104,7 @@ test() {
   SOURCE_URL=$(resolve_source_url)
   export SOURCE_URL
   bake_auth_args
-  docker buildx bake --load -f docker-bake.hcl "${BAKE_AUTH[@]}" backend-test
+  docker buildx bake --load -f docker-bake.hcl ${BAKE_AUTH[@]+"${BAKE_AUTH[@]}"} backend-test
   # TEST_COMMAND is an arbitrary shell command, not the image entrypoint.
   docker run --rm --entrypoint sh docs-backend-development:latest -c "$TEST_COMMAND"
 }
@@ -118,9 +118,9 @@ test() {
 # the stack and propagates the checks service's exit code.
 smoke() {
   local tag
-  load_env
+  load_env || return 1
   DOCS_SHA=$(resolve_docs_sha "$DOCS_REPOSITORY" "$DOCS_VERSION") || return 1
-  tag=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS")
+  tag=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS") || return 1
   DOCS_BACKEND_IMAGE=$(image_ref backend "$tag")
   DOCS_FRONTEND_IMAGE=$(image_ref frontend "$tag")
   export DOCS_BACKEND_IMAGE DOCS_FRONTEND_IMAGE THIRD_PARTY_APPS="${PLUGIN_APPS// /,}"

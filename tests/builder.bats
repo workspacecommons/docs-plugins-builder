@@ -306,6 +306,8 @@ setup() {
   [ "${#BAKE_AUTH[@]}" -eq 0 ]
   DOCS_REPOSITORY='git@github.com:org/docs.git' bake_auth_args
   [ "${BAKE_AUTH[*]}" == "--set *.ssh=default" ]
+  DOCS_REPOSITORY='deploy@forge.example:org/docs.git' bake_auth_args
+  [ "${BAKE_AUTH[*]}" == "--set *.ssh=default" ]
   DOCS_REPOSITORY='https://github.com/org/docs.git' GIT_AUTH_TOKEN='x' bake_auth_args
   [ "${BAKE_AUTH[*]}" == "--set *.secrets=id=GIT_AUTH_TOKEN,env=GIT_AUTH_TOKEN" ]
 }
@@ -316,4 +318,153 @@ setup() {
   [[ "$output" == *'docker login ghcr.io'* ]]
   [[ "$output" == *'REGISTRY_USERNAME and REGISTRY_PASSWORD'* ]]
   [[ "$output" == *'write:packages'* ]]
+}
+
+@test "validate_git_url accepts https, ssh, IPv6, and scp-style URLs and refuses backtracking, control chars, flags, or local/ext schemes" {
+  local ok bad
+  for ok in \
+    'https://github.com/org/repo.git' \
+    'https://[2001:db8::1]/org/repo.git' \
+    'ssh://git@github.com/org/repo.git' \
+    'ssh://deploy@forge.example/org/repo.git' \
+    'ssh://git@[2001:db8::1]:2222/org/repo.git' \
+    'git@github.com:org/repo.git' \
+    'deploy@forge.example:org/repo.git' \
+    'deploy@forge.example:/srv/git/repo.git' \
+    'forge:org/repo.git'; do
+    run validate_git_url "$ok"
+    [ "$status" -eq 0 ]
+  done
+  for bad in \
+    '' \
+    '--upload-pack=touch /tmp/pwn' \
+    'user@-oProxyCommand=id:org/repo.git' \
+    'a@b@-evil:org/repo.git' \
+    'ssh://-oProxyCommand=id/org/repo.git' \
+    'ssh://a@-oProxyCommand=id/org/repo.git' \
+    'ssh://-oProxyCommand=id@example.com/org/repo.git' \
+    'ssh://a@/etc/passwd' \
+    'https://a@-evil/repo.git' \
+    $'https://github.com/org/repo.git\x1b[31m' \
+    'file:///etc/passwd' \
+    'file:/etc/passwd' \
+    'file:./local-repo' \
+    'ext::sh -c id' \
+    'ext:foo/bar' \
+    'git@host::sh' \
+    'http://example.com/org/repo.git' \
+    'git://example.com/org/repo.git' \
+    '/tmp/local-repo'; do
+    run validate_git_url "$bad"
+    [ "$status" -eq 1 ]
+  done
+  run validate_docs_repository 'deploy@forge.example:org/docs.git'
+  [ "$status" -eq 0 ]
+  run validate_docs_repository 'forge:org/docs.git'
+  [ "$status" -eq 1 ]
+  run validate_docs_repository 'deploy@forge.example:/srv/git/docs.git'
+  [ "$status" -eq 1 ]
+}
+
+@test "validate_git_ref refuses flags, globs, and traversal syntax while accepting valid refs" {
+  local ok bad
+  for ok in 'main' 'v4.2.0' 'refs/tags/v4.2.0-rc1+build' 'feature/lti_1' 'release]candidate'; do
+    run validate_git_ref "$ok"
+    [ "$status" -eq 0 ]
+  done
+  for bad in '' '--upload-pack=id' '*' 'v1.*' 'main..dev' 'HEAD@{0}' 'bad[ref'; do
+    run validate_git_ref "$bad"
+    [ "$status" -eq 1 ]
+  done
+}
+
+@test "local_plugin_path refuses subdirectory traversal and symlinks escaping the plugin root while allowing spaces and root" {
+  local root="$BATS_TEST_TMPDIR/plugin-root" outside="$BATS_TEST_TMPDIR/outside"
+  local nl_sibling="$BATS_TEST_TMPDIR/plugin-root"$'\n'
+  mkdir -p "$root/sub" "$root/My Plugin" "$outside" "$nl_sibling"
+  ln -s "$outside" "$root/escape"
+  ln -s "$nl_sibling" "$root/nl-escape"
+  CONFIG_FILE="$BATS_TEST_TMPDIR/builder.yaml"
+
+  run local_plugin_path "$root" '../outside'
+  [ "$status" -eq 1 ]
+  run local_plugin_path "$root" '/etc'
+  [ "$status" -eq 1 ]
+  run local_plugin_path "$root" 'escape'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'escapes source root'* ]]
+  run local_plugin_path "$root" 'nl-escape'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'escapes source root'* ]]
+  run local_plugin_path "$root" 'sub'
+  [ "$status" -eq 0 ]
+  run local_plugin_path "$root" 'My Plugin'
+  [ "$status" -eq 0 ]
+  [ "$output" == "$root/My Plugin" ]
+  run confine_subdir '/' 'tmp'
+  [ "$status" -eq 0 ]
+}
+
+@test "hash_local_plugin hashes filenames containing spaces, backslashes, and newlines unambiguously" {
+  local plugin="$BATS_TEST_TMPDIR/plugin-spaces"
+  local two="$BATS_TEST_TMPDIR/two" one="$BATS_TEST_TMPDIR/one" digest first
+  mkdir -p "$plugin" "$two"
+  echo 'hello' > "$plugin/file with spaces.txt"
+  echo 'world' > "$plugin/sub\\name.txt"
+  CONFIG_FILE="$BATS_TEST_TMPDIR/builder.yaml"
+
+  run hash_local_plugin plugin-spaces
+  [ "$status" -eq 0 ]
+  [[ "$output" =~ ^[0-9a-f]{64}$ ]]
+
+  echo 'hello' > "$two/x"
+  echo 'world' > "$two/y"
+  digest=$(sha256_file "$two/y")
+  mkdir -p "$one/x"$'\n'"$digest  ."
+  echo 'hello' > "$one/x"$'\n'"$digest  ./y"
+
+  run hash_local_plugin two
+  [ "$status" -eq 0 ]
+  first="$output"
+  run hash_local_plugin one
+  [ "$status" -eq 0 ]
+  [ "$output" != "$first" ]
+}
+
+@test "resolve_git_ref ignores suffix-spoofed refs, resolves partial refs, and refuses ambiguous branch/tag collisions" {
+  local fake_bin="$BATS_TEST_TMPDIR/fake-bin"
+  mkdir -p "$fake_bin"
+  cat > "$fake_bin/git" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${MOCK_MODE:-}" == "suffix" ]]; then
+  printf '1111111111111111111111111111111111111111\trefs/heads/main\n'
+  printf '9999999999999999999999999999999999999999\trefs/heads/evil/refs/heads/main\n'
+  printf '8888888888888888888888888888888888888888\trefs/tags/evil/refs/tags/main^{}\n'
+elif [[ "${MOCK_MODE:-}" == "ambiguous" ]]; then
+  printf '1111111111111111111111111111111111111111\trefs/heads/v1\n'
+  printf '2222222222222222222222222222222222222222\trefs/tags/v1\n'
+elif [[ "${MOCK_MODE:-}" == "head" ]]; then
+  printf '3333333333333333333333333333333333333333\tHEAD\n'
+  printf '4444444444444444444444444444444444444444\trefs/heads/HEAD\n'
+elif [[ "${MOCK_MODE:-}" == "partial" ]]; then
+  printf '5555555555555555555555555555555555555555\trefs/pull/1/head\n'
+fi
+EOF
+  chmod +x "$fake_bin/git"
+
+  PATH="$fake_bin:$PATH" MOCK_MODE=suffix run resolve_git_ref 'https://github.com/org/repo.git' 'main'
+  [ "$status" -eq 0 ]
+  [ "$output" == '1111111111111111111111111111111111111111' ]
+
+  PATH="$fake_bin:$PATH" MOCK_MODE=ambiguous run resolve_git_ref 'https://github.com/org/repo.git' 'v1'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *'ambiguous'* ]]
+
+  PATH="$fake_bin:$PATH" MOCK_MODE=head run resolve_git_ref 'https://github.com/org/repo.git' 'HEAD'
+  [ "$status" -eq 0 ]
+  [ "$output" == '3333333333333333333333333333333333333333' ]
+
+  PATH="$fake_bin:$PATH" MOCK_MODE=partial run resolve_git_ref 'https://github.com/org/repo.git' 'pull/1/head'
+  [ "$status" -eq 0 ]
+  [ "$output" == '5555555555555555555555555555555555555555' ]
 }

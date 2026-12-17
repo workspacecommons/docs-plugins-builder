@@ -19,9 +19,20 @@ yaml() {
 # a git ref pins by the SHA it resolves to and a local folder by its
 # content digest, not by a version string, so the relaxation lives here
 # instead of inside validate_plugin_pins.
+# Reads one plugin list from builder.yaml as compact JSON lines, refusing a
+# non-sequence value (including YAML `false` or a bare scalar).
+read_plugin_entries() {
+  local list="$1"
+  yaml -o=json -I 0 "$list | select(tag == \"!!null\" or tag == \"!!seq\" or error(\"$list must be a YAML list\")) | (. // []) | .[]"
+}
+
+validate_plugins_section() {
+  yaml '.plugins | select(tag == "!!null" or tag == "!!map" or error(".plugins must be a YAML mapping")) | (. // {}) | keys | map(select(. != "backend" and . != "frontend")) | select(length == 0 or error("unknown key(s) under .plugins: " + join(", ")))' > /dev/null
+}
+
 read_plugins() {
   local list="$1" entries entry kind url ref sha subdir path token out="" pins=""
-  entries=$(yaml -o=json -I 0 "$list // [] | .[]") || return 1
+  entries=$(read_plugin_entries "$list") || return 1
   while IFS= read -r entry; do
     [[ -n "$entry" ]] || continue
     subdir=""
@@ -66,7 +77,7 @@ read_plugins() {
 # gives no clue.
 local_plugin_paths() {
   local list="$1" entries entry kind path
-  entries=$(yaml -o=json -I 0 "$list // [] | .[]") || return 1
+  entries=$(read_plugin_entries "$list") || return 1
   while IFS= read -r entry; do
     [[ -n "$entry" ]] || continue
     kind=$(classify_plugin_entry "$entry") || return 1
@@ -83,6 +94,16 @@ load_env() {
   NAME=$(yaml '.name // ""') || return 1
   DOCS_REPOSITORY=$(yaml '.docs.repository // ""') || return 1
   DOCS_VERSION=$(yaml '.docs.version // ""') || return 1
+  PLUGIN_APPS=$(yaml '.apps // [] | join(" ")') || return 1
+  # REGISTRY exported in the calling environment (CI) outranks the file.
+  if [[ -z "${REGISTRY+x}" ]]; then
+    REGISTRY=$(yaml '.registry // ""') || return 1
+  fi
+  [[ -n "$NAME" ]] || { printf 'error: %s is missing "name"\n' "$CONFIG_FILE" >&2; return 1; }
+  [[ -n "$DOCS_REPOSITORY" ]] || { printf 'error: %s is missing "docs.repository"\n' "$CONFIG_FILE" >&2; return 1; }
+  validate_docs_repository "$DOCS_REPOSITORY" || return 1
+  classify_docs_version "$DOCS_VERSION" > /dev/null || return 1
+  validate_plugins_section || return 1
   BACKEND_PLUGINS=$(read_plugins '.plugins.backend') || return 1
   FRONTEND_PLUGINS=$(read_plugins '.plugins.frontend') || return 1
   # A local plugin packs from an unversioned folder, so push refuses such a
@@ -90,17 +111,8 @@ load_env() {
   # apart from UNRELEASED so the two refuse conditions never merge.
   local_backend=$(local_plugin_paths '.plugins.backend') || return 1
   local_frontend=$(local_plugin_paths '.plugins.frontend') || return 1
-  LOCAL_PLUGINS=$(printf '%s\n%s\n' "$local_backend" "$local_frontend" | awk 'NF' | tr '\n' ' ')
+  LOCAL_PLUGINS=$(printf '%s\n%s\n' "$local_backend" "$local_frontend" | awk '/./' | tr '\n' ' ') || return 1
   LOCAL_PLUGINS="${LOCAL_PLUGINS% }"
-  PLUGIN_APPS=$(yaml '.apps // [] | join(" ")') || return 1
-  # REGISTRY exported in the calling environment (CI) outranks the file.
-  if [[ ! -v REGISTRY ]]; then
-    REGISTRY=$(yaml '.registry // ""') || return 1
-  fi
-  [[ -n "$NAME" ]] || { printf 'error: %s is missing "name"\n' "$CONFIG_FILE" >&2; return 1; }
-  [[ -n "$DOCS_REPOSITORY" ]] || { printf 'error: %s is missing "docs.repository"\n' "$CONFIG_FILE" >&2; return 1; }
-  validate_git_url "$DOCS_REPOSITORY" || return 1
-  classify_docs_version "$DOCS_VERSION" > /dev/null || return 1
   export NAME DOCS_REPOSITORY DOCS_VERSION BACKEND_PLUGINS FRONTEND_PLUGINS PLUGIN_APPS REGISTRY LOCAL_PLUGINS
 }
 
@@ -110,8 +122,8 @@ load_env() {
 # ref goes through ls-remote against exact branch/tag refspecs, refusing
 # ambiguous branch+tag collisions and preferring peeled annotated tags.
 resolve_git_ref() {
-  local repo="$1" ref="$2" kind out sha tmp head_sha tag_sha peeled_sha line_sha line_ref
-  local expected_head="" expected_tag="" expected_peeled=""
+  local repo="$1" ref="$2" kind out sha tmp head_sha tag_sha peeled_sha partial_sha partial_peeled_sha line_sha line_ref
+  local expected_head="" expected_tag="" expected_peeled="" expected_partial="" expected_partial_peeled=""
   local -a patterns
   validate_git_url "$repo" || return 1
   validate_git_ref "$ref" || return 1
@@ -129,9 +141,14 @@ resolve_git_ref() {
       expected_tag="refs/tags/$ref"
       expected_peeled="refs/tags/$ref^{}"
       patterns=("$expected_head" "$expected_tag" "$expected_peeled")
+      if [[ "$ref" == */* ]]; then
+        expected_partial="refs/$ref"
+        expected_partial_peeled="refs/$ref^{}"
+        patterns+=("$expected_partial" "$expected_partial_peeled")
+      fi
     fi
     out=$(git -c protocol.file.allow=never -c protocol.ext.allow=never ls-remote -- "$repo" "${patterns[@]}") || return 1
-    head_sha="" tag_sha="" peeled_sha=""
+    head_sha="" tag_sha="" peeled_sha="" partial_sha="" partial_peeled_sha=""
     while IFS=$'\t' read -r line_sha line_ref; do
       [[ -n "$line_sha" ]] || continue
       if [[ -n "$expected_peeled" && "$line_ref" == "$expected_peeled" ]]; then
@@ -140,15 +157,26 @@ resolve_git_ref() {
         head_sha="$line_sha"
       elif [[ -n "$expected_tag" && "$line_ref" == "$expected_tag" ]]; then
         tag_sha="$line_sha"
+      elif [[ -n "$expected_partial_peeled" && "$line_ref" == "$expected_partial_peeled" ]]; then
+        partial_peeled_sha="$line_sha"
+      elif [[ -n "$expected_partial" && "$line_ref" == "$expected_partial" ]]; then
+        partial_sha="$line_sha"
       fi
     done <<< "$out"
     tag_sha="${peeled_sha:-$tag_sha}"
+    partial_sha="${partial_peeled_sha:-$partial_sha}"
     if [[ -n "$head_sha" && -n "$tag_sha" && "$head_sha" != "$tag_sha" ]]; then
       printf 'error: ref "%s" is ambiguous in %s (matches both a branch and a tag); use refs/heads/%s or refs/tags/%s\n' \
         "$ref" "$repo" "$ref" "$ref" >&2
       return 1
     fi
     sha="${tag_sha:-$head_sha}"
+    if [[ -n "$sha" && -n "$partial_sha" && "$sha" != "$partial_sha" ]]; then
+      printf 'error: ref "%s" is ambiguous in %s (matches both %s and refs/%s); use a full refs/ path\n' \
+        "$ref" "$repo" "$ref" "$ref" >&2
+      return 1
+    fi
+    sha="${sha:-$partial_sha}"
     [[ -n "$sha" ]] || { printf 'error: %s not found in %s\n' "$ref" "$repo" >&2; return 1; }
     printf '%s\n' "$sha"
   else
@@ -184,7 +212,7 @@ resolve_docs_sha() {
 pack_plugin_list() {
   local list="$1" kind="$2" entries entry entry_kind url ref subdir path sha src tmp
   local args=""
-  entries=$(yaml -o=json -I 0 "$list // [] | .[]") || return 1
+  entries=$(read_plugin_entries "$list") || return 1
   while IFS= read -r entry; do
     [[ -n "$entry" ]] || continue
     subdir=""

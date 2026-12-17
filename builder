@@ -28,14 +28,17 @@ usage() { printf 'Usage: ./builder {plan | build | test | smoke | push}\n' >&2; 
 # derive tags, image names and label values in exactly one place.
 prepare_bake() {
   local kind
-  load_env
+  load_env || return 1
   DOCS_SHA=$(resolve_docs_sha "$DOCS_REPOSITORY" "$DOCS_VERSION") || return 1
-  TAG=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS")
+  TAG=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS") || return 1
   VERSION="$DOCS_VERSION"
   UNRELEASED=""
   kind=$(classify_docs_version "$DOCS_VERSION") || return 1
   [[ "$kind" == sha ]] && UNRELEASED="$DOCS_SHA"
+  BACKEND_PLUGIN_ARGS="$BACKEND_PLUGINS"
+  FRONTEND_PLUGIN_ARGS="$FRONTEND_PLUGINS"
   export DOCS_REPOSITORY DOCS_SHA BACKEND_PLUGINS FRONTEND_PLUGINS \
+    BACKEND_PLUGIN_ARGS FRONTEND_PLUGIN_ARGS \
     REGISTRY TAG VERSION SOURCE_URL UNRELEASED NAME LOCAL_PLUGINS
 }
 
@@ -73,11 +76,21 @@ bake_auth_args() {
   fi
 }
 
+# Allocates an isolated plugins staging folder inside the gitignored
+# .builder/plugins/ tree so concurrent `build` and `test` runs never collide
+# and an interrupted run never leaves untracked files.
+make_run_plugins_dir() {
+  local run_dir
+  mkdir -p "$PWD/.builder/plugins" || return 1
+  run_dir=$(mktemp -d "$PWD/.builder/plugins/run.XXXXXX") || return 1
+  printf '.builder/plugins/%s\n' "$(basename "$run_dir")"
+}
+
 # Never clone: BuildKit fetches the remote context itself. docker-bake.hcl
 # declares the targets, labels and tags; the script supplies them as the
 # exported variables above and runs the whole build in one bake call.
 build() {
-  local backend_image frontend_image
+  local backend_image frontend_image prev_plugins_dir="${PLUGINS_DIR:-}" run_dir rc=0
   prepare_bake || return 1
   SOURCE_URL=$(resolve_source_url)
   export SOURCE_URL
@@ -85,9 +98,19 @@ build() {
     printf 'error: set GITHUB_REPOSITORY or SOURCE_URL to label org.opencontainers.image.source\n' >&2
     return 1
   fi
-  pack_plugins || return 1
-  bake_auth_args
-  docker buildx bake --load -f docker-bake.hcl "${BAKE_AUTH[@]}" default
+  run_dir=$(make_run_plugins_dir) || return 1
+  trap 'rm -rf "${PWD:?}/${run_dir:?}"' INT TERM
+  PLUGINS_DIR="$run_dir"
+  export PLUGINS_DIR
+  pack_plugins all || rc=$?
+  if (( rc == 0 )); then
+    bake_auth_args
+    docker buildx bake --load -f docker-bake.hcl ${BAKE_AUTH[@]+"${BAKE_AUTH[@]}"} default || rc=$?
+  fi
+  rm -rf "${PWD:?}/${run_dir:?}"
+  trap - INT TERM
+  PLUGINS_DIR="$prev_plugins_dir"
+  (( rc == 0 )) || return "$rc"
   backend_image=$(image_ref backend "$TAG")
   frontend_image=$(image_ref frontend "$TAG")
   printf 'built %s and %s\n' "$backend_image" "$frontend_image"
@@ -96,6 +119,7 @@ build() {
 # Bake the backend-development target and run TEST_COMMAND inside it, so test
 # code never reaches the production images `build` tagged.
 test() {
+  local prev_plugins_dir="${PLUGINS_DIR:-}" run_dir test_tag rc=0
   if [[ -z "${TEST_COMMAND:-}" ]]; then
     printf 'TEST_COMMAND unset; skipping test\n'
     return 0
@@ -103,10 +127,25 @@ test() {
   prepare_bake || return 1
   SOURCE_URL=$(resolve_source_url)
   export SOURCE_URL
-  bake_auth_args
-  docker buildx bake --load -f docker-bake.hcl "${BAKE_AUTH[@]}" backend-test
+  run_dir=$(make_run_plugins_dir) || return 1
+  test_tag="docs-backend-development:test-$$-$(basename "$run_dir")"
+  trap 'rm -rf "${PWD:?}/${run_dir:?}"' INT TERM
+  PLUGINS_DIR="$run_dir"
+  TEST_TAG="$test_tag"
+  export PLUGINS_DIR TEST_TAG
+  pack_plugins backend || rc=$?
+  if (( rc == 0 )); then
+    bake_auth_args
+    docker buildx bake --load -f docker-bake.hcl ${BAKE_AUTH[@]+"${BAKE_AUTH[@]}"} backend-test || rc=$?
+  fi
+  rm -rf "${PWD:?}/${run_dir:?}"
+  trap - INT TERM
+  PLUGINS_DIR="$prev_plugins_dir"
+  (( rc == 0 )) || return "$rc"
   # TEST_COMMAND is an arbitrary shell command, not the image entrypoint.
-  docker run --rm --entrypoint sh docs-backend-development:latest -c "$TEST_COMMAND"
+  docker run --rm --entrypoint sh "$test_tag" -c "$TEST_COMMAND" || rc=$?
+  docker rmi -f "$test_tag" > /dev/null 2>&1 || true
+  return "$rc"
 }
 
 # Postgres is the only datastore Docs needs at runtime (DB_HOST=postgresql,
@@ -118,9 +157,13 @@ test() {
 # the stack and propagates the checks service's exit code.
 smoke() {
   local tag
-  load_env
+  load_env || return 1
+  if [[ -z "${PLUGIN_APPS//[[:space:]]/}" && ( -n "$BACKEND_PLUGINS" || -n "$FRONTEND_PLUGINS" ) ]]; then
+    printf 'error: %s configures plugins but has no "apps" for smoke to verify\n' "$CONFIG_FILE" >&2
+    return 1
+  fi
   DOCS_SHA=$(resolve_docs_sha "$DOCS_REPOSITORY" "$DOCS_VERSION") || return 1
-  tag=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS")
+  tag=$(compute_tag "$DOCS_VERSION" "$DOCS_SHA" "$NAME" "$BACKEND_PLUGINS" "$FRONTEND_PLUGINS") || return 1
   DOCS_BACKEND_IMAGE=$(image_ref backend "$tag")
   DOCS_FRONTEND_IMAGE=$(image_ref frontend "$tag")
   export DOCS_BACKEND_IMAGE DOCS_FRONTEND_IMAGE THIRD_PARTY_APPS="${PLUGIN_APPS// /,}"

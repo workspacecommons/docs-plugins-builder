@@ -31,7 +31,7 @@ services:
       DJANGO_SETTINGS_MODULE: impress.settings
       DJANGO_SECRET_KEY: ThisIsAnExampleKeyForDevPurposeOnly
       DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,docs-backend,docs-frontend
-      THIRD_PARTY_APPS: ${THIRD_PARTY_APPS:?set by ./builder smoke}
+      THIRD_PARTY_APPS: ${THIRD_PARTY_APPS?set by ./builder smoke}
       DB_HOST: postgresql
       DB_NAME: impress
       DB_USER: dinum
@@ -83,8 +83,8 @@ services:
       DJANGO_SETTINGS_MODULE: impress.settings
       DJANGO_SECRET_KEY: ThisIsAnExampleKeyForDevPurposeOnly
       DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,docs-backend
-      THIRD_PARTY_APPS: ${THIRD_PARTY_APPS:?set by ./builder smoke}
-      PLUGIN_APPS: ${PLUGIN_APPS:?set by ./builder smoke}
+      THIRD_PARTY_APPS: ${THIRD_PARTY_APPS?set by ./builder smoke}
+      PLUGIN_APPS: ${PLUGIN_APPS?set by ./builder smoke}
       DB_HOST: postgresql
       DB_NAME: impress
       DB_USER: dinum

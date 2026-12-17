@@ -4,6 +4,14 @@ variable "DOCS_REPOSITORY" {}
 variable "DOCS_SHA" {}
 variable "BACKEND_PLUGINS" {}
 variable "FRONTEND_PLUGINS" {}
+variable "BACKEND_PLUGIN_ARGS" {}
+variable "FRONTEND_PLUGIN_ARGS" {}
+variable "PLUGINS_DIR" {
+  default = ".builder/plugins/"
+}
+variable "TEST_TAG" {
+  default = "docs-backend-development:latest"
+}
 variable "REGISTRY" {}
 variable "TAG" {}
 variable "VERSION" {}
@@ -43,10 +51,10 @@ target "backend" {
   # Named build context the Docs Dockerfiles' plugin stage consumes; ./builder
   # build drops the packed wheels and tarballs into .builder/plugins/ first.
   contexts = {
-    plugins = ".builder/plugins/"
+    plugins = "${PLUGINS_DIR}"
   }
   args = {
-    DOCS_BACKEND_PLUGINS = "${BACKEND_PLUGINS}"
+    DOCS_BACKEND_PLUGINS = "${BACKEND_PLUGIN_ARGS}"
   }
   tags = ["${REGISTRY}${REGISTRY != "" ? "/" : ""}docs-${NAME}-backend:${TAG}"]
   labels = merge({
@@ -65,10 +73,10 @@ target "frontend" {
   dockerfile = "src/frontend/Dockerfile"
   target     = "frontend-production"
   contexts = {
-    plugins = ".builder/plugins/"
+    plugins = "${PLUGINS_DIR}"
   }
   args = {
-    DOCS_FRONTEND_PLUGINS = "${FRONTEND_PLUGINS}"
+    DOCS_FRONTEND_PLUGINS = "${FRONTEND_PLUGIN_ARGS}"
   }
   tags = ["${REGISTRY}${REGISTRY != "" ? "/" : ""}docs-${NAME}-frontend:${TAG}"]
   labels = merge({
@@ -86,10 +94,5 @@ target "frontend" {
 target "backend-test" {
   inherits = ["backend"]
   target   = "backend-development"
-  tags     = ["docs-backend-development:latest"]
-  # `test` never packs plugins, so drop the inherited plugins context rather
-  # than let buildx demand a folder no build run created.
-  contexts = {
-    plugins = ""
-  }
+  tags     = ["${TEST_TAG}"]
 }
